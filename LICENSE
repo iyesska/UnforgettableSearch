@@ -1,0 +1,12 @@
+UNFORGETTABLE SEARCH
+Copyright (c) 2026 iyesska. All rights reserved.
+
+License selection is intentionally pending. Until a license is added, the source
+is provided for evaluation and development with iyesska's permission only.
+
+Third-party components retain their own licenses:
+- Manrope, Copyright 2018 The Manrope Project Authors, SIL Open Font License 1.1.
+  See assets/fonts/OFL.txt.
+
+No third-party code beyond the Windows SDK (Win32, Direct2D, DirectWrite,
+Windows Imaging Component, UI Automation) and the Manrope typeface is included.

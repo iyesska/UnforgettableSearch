@@ -1,0 +1,14 @@
+.opencode/
+build/
+dist/
+.vs/
+out/
+*.user
+CMakeUserPresets.json
+*.usidx
+*.usidx.tmp
+*.log
+*.pdb
+*.ilk
+.DS_Store
+Thumbs.db
