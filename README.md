@@ -266,18 +266,21 @@ Measured on 2026-12-15 in this non-elevated environment, using the folder index:
 
 | Measurement | Result |
 | --- | --- |
-| Indexed items | 227,439 |
-| `ext:md` matches | 4,077 |
+| Indexed items in the app's folder cache | 227,439 |
+| `ext:md` matches in the app | 4,077 |
 | `ext:md` in the app | 1.6–8.4 ms across the captures above (8.4 ms worst observed) |
-| `ext:md` via `us_probe` | 2.08 ms |
-| `ext:png` via `us_probe` | 3.05 ms |
-| `path:Downloads ext:md` via `us_probe` | 14.12 ms |
+| Entries from a fresh `us_probe` scan | 219,804 |
+| `ext:md` via `us_probe` | 4,074 matches in 0.85–2.41 ms |
+| `ext:png` via `us_probe` | 2,578 matches in 1.29–1.33 ms |
+| `path:Downloads ext:md` via `us_probe` | 2,571 matches in 14.34–15.78 ms |
 | Core checks | 56/56 pass |
 
-The target is under 50 ms per query. These are single-machine numbers, not a
-general benchmark; index size, storage and the elevation path change the result.
-No MFT timing is claimed here because the elevated path could not be exercised
-in this environment.
+The probe ranges cover two runs, because query latency moves between runs. The
+app cache and the fresh probe scan differ slightly because the cache was built
+before some files changed. The target is under 50 ms per query. These are
+single-machine numbers, not a general benchmark; index size, storage and the
+elevation path change the result. No MFT timing is claimed here because the
+elevated path could not be exercised in this environment.
 
 ## Accessibility
 

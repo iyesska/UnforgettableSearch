@@ -77,11 +77,11 @@ Query language: terms, quoted phrases, `!` or `-` negation, `ext:png,jpg`,
 `case:on` / `case:off`, and `*` / `?` wildcards. No size or date filters in v1.
 
 Measured on 2026-12-15 in this non-elevated environment: 227,439 indexed items;
-`ext:md` returned 4,077 matches in 1.6-8.4 ms across app captures (8.4 ms worst
-observed); the developer probe measured `ext:md` at 2.08 ms, `ext:png` at
-3.05 ms and `path:Downloads ext:md` at 14.12 ms; 56/56 core checks pass. These
-are single-machine numbers, not a general benchmark. The query target is under
-50 ms.
+`ext:md` returned 4,077 matches in 1.6–8.4 ms across app captures (8.4 ms worst
+observed); the developer probe measured `ext:md` at 0.85–2.41 ms, `ext:png` at
+1.29–1.33 ms and `path:Downloads ext:md` at 14.34–15.78 ms over two runs; 56/56
+core checks pass. These are single-machine numbers, not a general benchmark. The
+query target is under 50 ms.
 
 Constraints: no content search, no size or date filters, no network indexing,
 no installer, code signing or auto-update in v1. The MFT/USN code is implemented
