@@ -31,6 +31,8 @@ struct Settings {
     bool open_at_signin = false;
     bool hide_on_focus_loss = false;
     bool show_hidden = false;
+    bool exclude_hidden = false;
+    bool exclude_system = false;
     bool welcome_seen = false;
 
     bool has_window_position = false;
@@ -44,6 +46,11 @@ struct Settings {
     /// Extra folders to index when the MFT is unavailable. Empty means the
     /// known user folders.
     std::vector<std::wstring> folders;
+    /// Folders whose subtrees are left out of the index and the results.
+    std::vector<std::wstring> excluded_folders;
+    /// Name wildcards such as `*.tmp` or `node_modules`; a matching folder also
+    /// hides its descendants.
+    std::vector<std::wstring> excluded_patterns;
 };
 
 /// `%LOCALAPPDATA%\UnforgettableSearch\settings.ini`

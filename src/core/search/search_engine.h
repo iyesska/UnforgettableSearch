@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/search/app_index.h"
+#include "core/search/exclusions.h"
 #include "core/search/index.h"
 #include "core/search/types.h"
 
@@ -28,7 +29,7 @@ public:
     void Stop();
 
     void Submit(std::wstring text, Filter filter, SortMode sort, std::size_t limit,
-                bool show_hidden);
+                bool show_hidden, ExclusionRules exclusions);
 
 private:
     struct Request {
@@ -38,6 +39,7 @@ private:
         SortMode sort = SortMode::Relevance;
         std::size_t limit = 200;
         bool show_hidden = false;
+        ExclusionRules exclusions;
     };
 
     void Loop();

@@ -54,17 +54,22 @@ instead of hard-coding it in a new file.
   real state; do not ship a control that only looks enabled.
 - **Measured claims only.** Do not invent benchmarks, testimonials or
   screenshots. If you cite a number, state the machine and environment.
+- **Publish on every push.** Every push to GitHub updates `README.md` to match
+  the change and publishes a GitHub release for the pushed version, with a
+  matching `vX.Y.Z` tag and the portable Windows zip asset. Bump
+  `project(... VERSION ...)` in `CMakeLists.txt` and the `US_VERSION` fallback
+  in `src/app/main.cpp` when the version changes.
 
 ## Architecture
 
 | Area | Path | Responsibility |
 | --- | --- | --- |
-| Core search | `src/core/search` | `FileIndex`, query parser and matcher, `SearchEngine`, `Indexer`, MFT/USN reader, folder scan, Start Menu app index, thread pool. |
+| Core search | `src/core/search` | `FileIndex`, query parser and matcher, `SearchEngine`, `Indexer`, MFT/USN reader, folder scan, exclusion rules, Start Menu app index, thread pool. |
 | Core storage | `src/core/storage` | `settings.ini` load/save and local data paths. |
 | Core text | `src/core/text` | `core::tr`, size and date formatting, UTF-8 conversion. |
 | Windows platform | `src/platform/windows` | Elevation and relaunch, per-user sign-in entry, shell open/reveal/properties/clipboard, system theme and high contrast, Win32 error text. |
 | UI | `src/ui` | Direct2D/DirectWrite renderer, theme, geometry, icons, title bar, UI Automation provider. |
-| Application | `src/app` | `wWinMain`, single instance, main window, tray, hotkey, settings menu, screenshot capture. |
+| Application | `src/app` | `wWinMain`, single instance, main window, Options page, result context menu, tray, hotkey, screenshot capture. |
 
 Indexing and search run on background workers. The UI thread reads prepared
 results and paints. Do not move indexing, folder enumeration, MFT reads, shell
@@ -79,15 +84,21 @@ calls or Start Menu scanning onto the window thread.
   folder index must say `Refresh to see new files`.
 - Cache under `%LOCALAPPDATA%\UnforgettableSearch\index`. The MFT cache is
   validated before reuse (volume serial, journal id, USN range); the folder cache
-  is reused when present. Keep validation honest; a corrupt or stale cache must
-  rebuild, not return wrong results.
+  is reused when present and its exclusion signature matches. Keep validation
+  honest; a corrupt or stale cache must rebuild, not return wrong results.
+- Exclusions live in `src/core/search/exclusions.*`: hidden/system toggles,
+  normalized folder paths and single-name wildcard patterns. Apply them when
+  pruning the folder scan and when filtering search results (so the MFT path is
+  covered too), and include the exclusion signature in folder-cache validation.
+  Do not implement exclusions only in the UI layer.
 - The MFT path catches up through the USN journal. The folder path is a snapshot;
-  `Ctrl+R` and `F5` reindex, and the tray menu offers **Reindex**.
+  `Ctrl+R` and `F5` reindex, the tray menu offers **Reindex**, and changing an
+  exclusion refreshes the index.
 - Search runs on the worker and the newest generation wins. Do not block the UI
   thread on a query or repaint stale results over newer ones.
 - Add query syntax in `src/core/search/query.cpp`, document it in `README.md`,
   and add or update checks in `tests/test_main.cpp`. No size or date filters in
-  v1 unless the product scope changes first.
+  v0.2 unless the product scope changes first.
 - Keep `core::tr` strings exact in English and Spanish. Do not ship a string that
   exists only in a screenshot or a menu.
 
@@ -95,7 +106,8 @@ calls or Start Menu scanning onto the window thread.
 
 - The launcher keeps the family chrome: custom borderless title bar, search
   pill, All/Files/Folders/Apps chips, results list, 280 DIP detail panel, status
-  bar and the settings menu. Use the shared geometry constants, not new numbers.
+  bar, Options page and result context menu. Use the shared geometry constants,
+  not new numbers.
 - File details show Kind, Size, Modified and Location. App details show Kind,
   Shortcut, Target and Modified. Do not add a field that has no real value.
 - Every interactive element needs default, hover, pressed, keyboard focus and
@@ -126,7 +138,7 @@ Run the core suite:
 build\release\bin\us_core_tests.exe
 ```
 
-Current expected output: `56 checks, 0 failures`. If you add checks, update this
+Current expected output: `90 checks, 0 failures`. If you add checks, update this
 number and the performance/status text in `README.md`.
 
 Launch the application:
@@ -151,11 +163,13 @@ Capture visual checks to `build\` or `%TEMP%`; do not overwrite
 `docs\screenshots\` unless the change is meant to update the documentation.
 
 ```powershell
-build\release\bin\UnforgettableSearch.exe --screenshot build\startup-dark.png --dark
-build\release\bin\UnforgettableSearch.exe --screenshot build\hero-dark.png --query "ext:md" --dark
-build\release\bin\UnforgettableSearch.exe --screenshot build\hero-light.png --query "ext:md" --light
+build\release\bin\UnforgettableSearch.exe --screenshot build\startup-dark.png --dark --english
+build\release\bin\UnforgettableSearch.exe --screenshot build\hero-dark.png --query "ext:md" --dark --english
+build\release\bin\UnforgettableSearch.exe --screenshot build\hero-light.png --query "ext:md" --light --english
 build\release\bin\UnforgettableSearch.exe --screenshot build\hero-es.png --query "ext:md" --dark --spanish
-build\release\bin\UnforgettableSearch.exe --screenshot build\hero-dark-150.png --query "ext:md" --dark --scale 1.5
+build\release\bin\UnforgettableSearch.exe --screenshot build\hero-dark-150.png --query "ext:md" --dark --english --scale 1.5
+build\release\bin\UnforgettableSearch.exe --screenshot build\options-dark.png --options --dark --english
+build\release\bin\UnforgettableSearch.exe --screenshot build\context-menu-dark.png --query "ext:md" --context-menu --dark --english
 ```
 
 `--screenshot` captures the window and exits. At 150% the host work area may clamp
@@ -168,9 +182,12 @@ the window height; note the real pixel size when you record the image.
 - Do not add third-party code beyond the Windows SDK (Win32, Direct2D,
   DirectWrite, Windows Imaging Component, UI Automation) and the Manrope
   typeface without iyesska's approval.
-- No installer, code signing or auto-update in v1. Do not add them as a side
+- No installer, code signing or auto-update in v0.2.0. Do not add them as a side
   effect of another change.
 - License selection is pending. Do not relicense the repository.
+- Release builds are published as a GitHub release on the pushed version tag
+  with a portable zip asset built from the Release output; do not commit the zip
+  or build output to the repository.
 
 ## Definition of done
 
@@ -185,3 +202,6 @@ Before calling work finished:
 5. Update `README.md` for user-visible behavior; update `PRODUCT.md` only if the
    product intent changed.
 6. Leave the tree clean, and do not commit `.opencode`.
+7. For every push to GitHub, update `README.md` and publish a GitHub release for
+   that version with a matching tag and portable zip asset, then verify the
+   published release.

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(UnforgettableSearch
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Native Windows launcher and instant file search"
     HOMEPAGE_URL "https://github.com/iyesska/UnforgettableSearch"
     LANGUAGES CXX)
@@ -35,6 +35,7 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/app/resources.rc.in" "${US_RESOU
 
 set(US_CORE_SOURCES
     src/core/search/app_index.cpp
+    src/core/search/exclusions.cpp
     src/core/search/folder_index.cpp
     src/core/search/index.cpp
     src/core/search/indexer.cpp

@@ -89,6 +89,17 @@ constexpr float kDetailPadding = 24.0f;
 constexpr float kDetailMediaTile = 34.0f;
 constexpr float kDetailCardRadius = 10.0f;
 
+// Options page. The launcher reuses its list conventions for settings rows.
+constexpr float kOptionsMaxWidth = 720.0f;
+constexpr float kOptionsSidePadding = 20.0f;
+constexpr float kOptionsHeaderHeight = 64.0f;
+constexpr float kOptionsRowHeight = 34.0f;
+constexpr float kOptionsHeadingHeight = 28.0f;
+constexpr float kOptionsRowPadding = 12.0f;
+constexpr float kOptionsControlSize = 16.0f;
+constexpr float kOptionsBackSize = 30.0f;
+constexpr float kOptionsAddButtonWidth = 56.0f;
+
 // Floating surfaces.
 constexpr float kMenuRadius = 9.0f;
 constexpr float kMenuPadding = 6.0f;

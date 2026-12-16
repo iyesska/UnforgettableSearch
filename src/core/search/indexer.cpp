@@ -1,9 +1,11 @@
 ﻿#include "core/search/indexer.h"
 
+#include "core/search/exclusions.h"
 #include "core/search/folder_index.h"
 #include "core/search/mft.h"
 #include "core/search/query.h"
 #include "core/text/localization.h"
+#include "core/text/utf8.h"
 #include "platform/windows/app_runtime.h"
 #include "platform/windows/win32_error.h"
 
@@ -12,6 +14,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <unordered_map>
 
 namespace uf::core::search {
@@ -35,6 +40,36 @@ std::wstring folded_root(std::wstring_view root) {
 
 bool volume_matches(const VolumeInfo& left, const VolumeInfo& right) {
     return folded_root(left.root) == folded_root(right.root);
+}
+
+std::string read_text_file(const std::wstring& path) {
+    std::ifstream file(std::filesystem::path(path), std::ios::binary);
+    if (!file) {
+        return {};
+    }
+    std::ostringstream contents;
+    contents << file.rdbuf();
+    return contents.str();
+}
+
+void write_text_file(const std::wstring& path, std::string_view text) {
+    const std::wstring temporary = path + L".tmp";
+    std::ofstream file(std::filesystem::path(temporary), std::ios::binary | std::ios::trunc);
+    if (!file) {
+        return;
+    }
+    file.write(text.data(), static_cast<std::streamsize>(text.size()));
+    file.flush();
+    if (!file) {
+        file.close();
+        DeleteFileW(temporary.c_str());
+        return;
+    }
+    file.close();
+    if (MoveFileExW(temporary.c_str(), path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE) {
+        DeleteFileW(temporary.c_str());
+    }
 }
 
 } // namespace
@@ -323,7 +358,21 @@ void Indexer::BuildFolders() {
         force = force_rebuild_;
         force_rebuild_ = false;
     }
-    if (!force && !folder_cache_path_.empty()) {
+    const Settings settings = [this] {
+        std::lock_guard lock(mutex_);
+        return settings_;
+    }();
+    const ExclusionRules exclusions = exclusion_rules(settings);
+    const std::wstring signature_path = folder_cache_path_ + L".exclusions";
+    const std::string wanted_signature = core::wide_to_utf8(exclusion_signature(exclusions));
+    std::string cached_signature = read_text_file(signature_path);
+    if (cached_signature.empty() && !folder_cache_path_.empty()) {
+        // Caches written before exclusions existed were built without any.
+        cached_signature = "00";
+    }
+    const bool exclusions_match = cached_signature == wanted_signature;
+
+    if (!force && exclusions_match && !folder_cache_path_.empty()) {
         set_phase(IndexProgress::Phase::LoadingCache, IndexSource::Folders);
         if (index_.Load(folder_cache_path_)) {
             const EntryCounts cached_counts = index_.counts();
@@ -351,14 +400,10 @@ void Indexer::BuildFolders() {
 
     set_phase(IndexProgress::Phase::ReadingFolders, IndexSource::Folders);
     index_.Clear();
-    const Settings settings = [this] {
-        std::lock_guard lock(mutex_);
-        return settings_;
-    }();
     std::vector<std::wstring> roots = settings.folders.empty() ? default_folder_roots()
                                                                : settings.folders;
     const FolderScanResult result = scan_folders(
-        index_, roots, [this] { return stop_requested(); },
+        index_, roots, exclusions, [this] { return stop_requested(); },
         [this](std::uint64_t files, std::uint64_t folders, const std::wstring& current) {
             (void)files;
             (void)folders;
@@ -373,6 +418,7 @@ void Indexer::BuildFolders() {
     set_counts();
     if (!folder_cache_path_.empty()) {
         index_.Save(folder_cache_path_);
+        write_text_file(signature_path, wanted_signature);
     }
     IndexProgress ready;
     ready.phase = result.files == 0 && result.folders == 0 ? IndexProgress::Phase::Error
@@ -381,6 +427,7 @@ void Indexer::BuildFolders() {
     ready.elevated = platform::is_elevated();
     ready.can_reindex = true;
     ready.live_updates = false;
+    ready.excluded = result.excluded;
     ready.elapsed_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                   build_started_)

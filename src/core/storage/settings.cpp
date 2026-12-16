@@ -155,6 +155,10 @@ Settings load_settings(const std::wstring& path) {
     settings.hide_on_focus_loss =
         parse_bool(value_of(entries, "general.hide_on_focus_loss", "0"), false);
     settings.show_hidden = parse_bool(value_of(entries, "search.show_hidden", "0"), false);
+    settings.exclude_hidden =
+        parse_bool(value_of(entries, "general.exclude_hidden", "0"), false);
+    settings.exclude_system =
+        parse_bool(value_of(entries, "general.exclude_system", "0"), false);
     settings.welcome_seen = parse_bool(value_of(entries, "general.welcome", "0"), false);
 
     settings.has_window_position =
@@ -180,6 +184,20 @@ Settings load_settings(const std::wstring& path) {
             settings.folders.push_back(std::move(item));
         }
     }
+    for (std::size_t index = 0; index < 32; ++index) {
+        const std::string key = "exclude.folder." + std::to_string(index);
+        std::wstring item = utf8_to_wide(value_of(entries, key.c_str()));
+        if (!item.empty() && item.size() <= 1024) {
+            settings.excluded_folders.push_back(std::move(item));
+        }
+    }
+    for (std::size_t index = 0; index < 32; ++index) {
+        const std::string key = "exclude.pattern." + std::to_string(index);
+        std::wstring item = utf8_to_wide(value_of(entries, key.c_str()));
+        if (!item.empty() && item.size() <= 260) {
+            settings.excluded_patterns.push_back(std::move(item));
+        }
+    }
     return settings;
 }
 
@@ -198,6 +216,8 @@ void save_settings(const std::wstring& path, const Settings& settings) {
     file << "general.hide_on_focus_loss=" << (settings.hide_on_focus_loss ? 1 : 0) << "\n";
     file << "general.welcome=" << (settings.welcome_seen ? 1 : 0) << "\n";
     file << "search.show_hidden=" << (settings.show_hidden ? 1 : 0) << "\n";
+    file << "general.exclude_hidden=" << (settings.exclude_hidden ? 1 : 0) << "\n";
+    file << "general.exclude_system=" << (settings.exclude_system ? 1 : 0) << "\n";
     file << "window.has_position=" << (settings.has_window_position ? 1 : 0) << "\n";
     file << "window.x=" << settings.window_x << "\n";
     file << "window.y=" << settings.window_y << "\n";
@@ -211,6 +231,18 @@ void save_settings(const std::wstring& path, const Settings& settings) {
     const std::size_t folder_count = std::min<std::size_t>(16, settings.folders.size());
     for (std::size_t index = 0; index < folder_count; ++index) {
         file << "folders." << index << "=" << wide_to_utf8(settings.folders[index]) << "\n";
+    }
+    const std::size_t excluded_folder_count =
+        std::min<std::size_t>(32, settings.excluded_folders.size());
+    for (std::size_t index = 0; index < excluded_folder_count; ++index) {
+        file << "exclude.folder." << index << "="
+             << wide_to_utf8(settings.excluded_folders[index]) << "\n";
+    }
+    const std::size_t excluded_pattern_count =
+        std::min<std::size_t>(32, settings.excluded_patterns.size());
+    for (std::size_t index = 0; index < excluded_pattern_count; ++index) {
+        file << "exclude.pattern." << index << "="
+             << wide_to_utf8(settings.excluded_patterns[index]) << "\n";
     }
     file.flush();
     if (!file) {

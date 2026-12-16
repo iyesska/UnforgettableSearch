@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/search/exclusions.h"
 #include "core/search/query.h"
 #include "core/search/thread_pool.h"
 #include "core/search/types.h"
@@ -83,7 +84,8 @@ public:
 
     [[nodiscard]] SearchResults Search(const Query& query, Filter filter, SortMode sort,
                                        std::size_t limit, bool show_hidden,
-                                       std::uint64_t generation) const;
+                                       std::uint64_t generation,
+                                       const ExclusionRules& exclusions = {}) const;
 
     [[nodiscard]] bool info_of(EntryIndex entry, EntryView& view) const;
     [[nodiscard]] std::wstring path_of(EntryIndex entry) const;

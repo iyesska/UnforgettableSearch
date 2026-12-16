@@ -102,6 +102,8 @@ CONTROLTYPEID ControlTypeFor(UiaRole role) {
         return UIA_ListControlTypeId;
     case UiaRole::Edit:
         return UIA_EditControlTypeId;
+    case UiaRole::MenuItem:
+        return UIA_MenuItemControlTypeId;
     case UiaRole::Pane:
         break;
     }
@@ -588,6 +590,7 @@ HRESULT ElementProvider::GetPatternProvider(PATTERNID pattern, IUnknown** result
     case UiaRole::Button:
     case UiaRole::TabItem:
     case UiaRole::ListItem:
+    case UiaRole::MenuItem:
         if (pattern == UIA_InvokePatternId) {
             *result = static_cast<IInvokeProvider*>(this);
         }
@@ -750,7 +753,8 @@ HRESULT ElementProvider::GetPropertyValue(PROPERTYID property, VARIANT* result) 
     case UIA_IsInvokePatternAvailablePropertyId:
         *result = BoolVariant(element->role == UiaRole::Button ||
                               element->role == UiaRole::TabItem ||
-                              element->role == UiaRole::ListItem);
+                              element->role == UiaRole::ListItem ||
+                              element->role == UiaRole::MenuItem);
         break;
     case UIA_IsTogglePatternAvailablePropertyId:
         *result = BoolVariant(element->role == UiaRole::Toggle);

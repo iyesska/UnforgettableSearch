@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/search/exclusions.h"
 #include "core/search/indexer.h"
 #include "core/search/search_engine.h"
 #include "core/storage/settings.h"
@@ -28,6 +29,8 @@ struct StartupOptions {
     bool background = false;
     std::wstring initial_query;
     float scale_override = 0.0f;
+    bool open_options = false;
+    bool open_context_menu = false;
 };
 
 class MainWindow {
@@ -46,25 +49,64 @@ private:
     enum class FocusTarget {
         Search,
         Results,
+        Options,
+    };
+
+    enum class Screen {
+        Search,
+        Options,
     };
 
     enum class MenuCommand {
         None,
-        ThemeSystem,
-        ThemeLight,
-        ThemeDark,
-        IndexAuto,
-        IndexMft,
-        IndexFolders,
-        ToggleHidden,
+        OpenSelected,
+        RevealSelected,
+        CopySelectedPath,
+        CopySelectedName,
+        ExcludeSelectedFolder,
+        ExcludeSelectedExtension,
+        PropertiesSelected,
+    };
+
+    enum class OptionAction {
+        None,
+        Back,
+        CycleIndex,
+        Reindex,
+        RestartElevated,
+        ToggleExcludeHidden,
+        ToggleExcludeSystem,
+        ToggleShowHidden,
+        AddFolder,
+        RemoveFolder,
+        AddPattern,
+        RemovePattern,
+        CommitPattern,
+        CycleTheme,
+        CycleLanguage,
         ToggleOnTop,
         ToggleHideOnFocus,
         ToggleSignin,
-        LanguageEnglish,
-        LanguageSpanish,
-        Reindex,
-        RestartElevated,
-        Exit,
+    };
+
+    struct OptionRow {
+        enum class Kind {
+            Heading,
+            Action,
+            Toggle,
+            Text,
+            Edit,
+        };
+
+        Kind kind = Kind::Action;
+        OptionAction action = OptionAction::None;
+        std::wstring label;
+        std::wstring value;
+        std::wstring key;
+        std::wstring help;
+        int index = -1;
+        bool checked = false;
+        bool enabled = true;
     };
 
     struct MenuEntry {
@@ -110,6 +152,8 @@ private:
     void PaintDetail();
     void PaintStatus();
     void PaintMenu();
+    void PaintOptions();
+    void PaintOptionRow(const OptionRow& row, std::size_t index, D2D1_RECT_F rect);
 
     void DrawTrimmed(std::wstring_view text, D2D1_RECT_F rect, float size,
                      DWRITE_FONT_WEIGHT weight, D2D1_COLOR_F color,
@@ -130,6 +174,15 @@ private:
     [[nodiscard]] D2D1_RECT_F ClearButtonRect() const;
     [[nodiscard]] D2D1_RECT_F GearRect() const;
     [[nodiscard]] D2D1_RECT_F MenuRect() const;
+    [[nodiscard]] D2D1_RECT_F MenuRowRect(std::size_t index) const;
+    [[nodiscard]] D2D1_RECT_F OptionsRect() const;
+    [[nodiscard]] D2D1_RECT_F OptionsListRect() const;
+    [[nodiscard]] D2D1_RECT_F OptionsBackRect() const;
+    [[nodiscard]] D2D1_RECT_F OptionsRowRect(std::size_t index) const;
+    [[nodiscard]] D2D1_RECT_F OptionsEditAddRect() const;
+    [[nodiscard]] int OptionsHitTest(float x, float y) const;
+    [[nodiscard]] float OptionRowHeight(const OptionRow& row) const;
+    [[nodiscard]] int OptionsMaxScroll() const;
     [[nodiscard]] D2D1_RECT_F DetailActionRect(int index) const;
     [[nodiscard]] D2D1_RECT_F RowRect(std::size_t row) const;
     [[nodiscard]] bool DetailVisible() const;
@@ -189,11 +242,26 @@ private:
     void RemoveHotkey();
     void ShowStatus(std::wstring text);
 
-    void OpenMenu();
     void CloseMenu();
-    void BuildMenu();
+    void BuildResultMenu();
+    void OpenResultMenu(D2D1_POINT_2F anchor);
     void RunMenuCommand(MenuCommand command);
     [[nodiscard]] bool MenuHitTest(float x, float y, std::size_t& index) const;
+
+    void OpenOptions();
+    void CloseOptions();
+    void RebuildOptions();
+    void MoveOptionsSelection(int delta);
+    void EnsureOptionsVisible();
+    void InvokeOptionAction(const OptionRow& row);
+    void BeginPatternEdit();
+    void CommitPatternEdit();
+    void CancelPatternEdit();
+    bool HandleOptionsKey(WPARAM key, bool shift, bool control);
+    bool HandleOptionsEditKey(WPARAM key, bool shift, bool control);
+    bool AddExcludedFolder(std::wstring path);
+    bool AddExcludedPattern(std::wstring pattern);
+    void ApplyExclusionChange();
 
     void UiaInvoke(std::wstring_view key);
     void UiaFocus(std::wstring_view key);
@@ -243,6 +311,7 @@ private:
     bool caret_visible_ = true;
 
     core::search::Filter filter_ = core::search::Filter::All;
+    Screen screen_ = Screen::Search;
 
     std::vector<core::search::SearchResultItem> items_;
     std::vector<Row> rows_;
@@ -256,13 +325,36 @@ private:
     int hover_chip_ = -1;
     bool hover_clear_ = false;
     bool hover_gear_ = false;
+    bool hover_options_back_ = false;
     int hover_action_ = -1;
     int pressed_action_ = -1;
     bool pressed_clear_ = false;
 
+    bool pressed_options_back_ = false;
+    bool hover_edit_add_ = false;
+    bool pressed_options_add_ = false;
+    std::vector<OptionRow> option_rows_;
+    int option_selected_ = -1;
+    int option_hover_ = -1;
+    int option_pressed_ = -1;
+    int options_scroll_ = 0;
+    bool options_editing_ = false;
+    std::wstring options_edit_text_;
+    std::size_t options_edit_caret_ = 0;
+
     bool menu_open_ = false;
+    bool menu_screenshot_pending_ = false;
     int menu_hover_ = -1;
     std::vector<MenuEntry> menu_entries_;
+    D2D1_POINT_2F menu_anchor_{};
+    bool menu_context_ = false;
+    float menu_width_ = ui::kMenuLauncherWidth;
+    float menu_row_height_ = ui::kMenuLauncherRowHeight;
+    float menu_heading_height_ = ui::kMenuLauncherHeadingHeight;
+    std::wstring menu_target_path_;
+    std::wstring menu_target_name_;
+    bool menu_target_folder_ = false;
+    bool menu_target_app_ = false;
     std::wstring status_message_;
 
     Detail detail_;

@@ -9,34 +9,56 @@ says which index answered.
 
 ## Status
 
-**v0.1.0 — implemented and built.** The native shell, folder index, binary
+**v0.2.0 — implemented and built.** Adds an in-window Options page, index
+exclusions and a result context menu to the native shell, folder index, binary
 cache, search worker, query language, Start Menu app index, launcher UI, tray
 icon and global hotkey, settings, English/Spanish localization, UI Automation
-provider and core test suite are in place.
+provider and core test suite.
 
 The MFT/USN reader is implemented and unit-tested at the parser and record
 level. The elevation path could not be exercised in the current non-elevated
 environment, so the folder index is the verified path in this release. There is
-no installer, code signing or auto-update in v1.
+no installer, code signing or auto-update in v0.2.0.
 
 ## Screenshots
 
 | Startup | `ext:md`, dark |
 | --- | --- |
 | ![Startup in the dark theme: search pill, filter chips, Start Menu apps and the detail panel](docs/screenshots/startup-dark.png) | ![ext:md query in the dark theme: 4,077 matches](docs/screenshots/hero-dark.png) |
-| Search pill, All/Files/Folders/Apps chips, Start Menu apps and the 280 DIP detail panel. | 4,077 matches for `ext:md` in the folder index of 227,439 items; 8.4 ms. |
+| Search pill, All/Files/Folders/Apps chips, Start Menu apps and the 280 DIP detail panel. | 4,077 matches for `ext:md` in the folder index of 227,439 items; 2.9 ms. |
 
 | `ext:md`, light | `ext:md`, Spanish |
 | --- | --- |
 | ![ext:md query in the light theme](docs/screenshots/hero-light.png) | ![ext:md query in Spanish, dark theme](docs/screenshots/hero-es.png) |
-| The same query and result set in the light theme; 7.4 ms. | The same query with the Spanish interface; 3.5 ms. |
+| The same query and result set in the light theme; 2.7 ms. | The same query with the Spanish interface; 3.6 ms. |
 
 | 150% scale check |
 | --- |
 | ![ext:md query at 150% scale](docs/screenshots/hero-dark-150.png) |
-| Captured at 1320 × 720 because the host work area clamps the window height; 1.6 ms. The detail panel drops fields that do not fit at this height. |
+| Captured at 1320 × 720 because the host work area clamps the window height; 2.7 ms. The detail panel drops fields that do not fit at this height. |
 
-All five images are captures of the running application.
+| Options, dark | Options, light |
+| --- | --- |
+| ![Options page in the dark theme: index source, exclusions and excluded patterns](docs/screenshots/options-dark.png) | ![Options page in the light theme](docs/screenshots/options-light.png) |
+| Index source and status, exclusions, excluded folder and patterns, inline pattern field and the Results section. | The same Options page in the light theme. |
+
+| Options, Spanish | Options at 150% scale |
+| --- | --- |
+| ![Options page in Spanish, dark theme](docs/screenshots/options-es.png) | ![Options page at 150% scale](docs/screenshots/options-dark-150.png) |
+| The Spanish interface with the same real settings. | Captured at 1320 × 720 because the host work area clamps the window height. |
+
+| Result context menu, dark | Result context menu, Spanish |
+| --- | --- |
+| ![Result context menu in the dark theme](docs/screenshots/context-menu-dark.png) | ![Result context menu in the Spanish interface](docs/screenshots/context-menu-es.png) |
+| Open, reveal, copy, exclude folder or extension, and properties for the selected `SKILL.md` result. | The same context menu in Spanish. |
+
+All images are captures of the running v0.2.0 application in this non-elevated
+environment. The Options captures were taken with real exclusions applied on the
+test machine (exclude hidden items, `C:\Users\yessk\Downloads`, `*.tmp` and
+`node_modules`), which brought the folder index to 59,460 items. In these
+captures another running application already owned `Ctrl+Alt+Space`, so the
+status bar shows the real **Hotkey unavailable** warning instead of the shortcut
+hint.
 
 ## Features
 
@@ -48,11 +70,14 @@ All five images are captures of the running application.
 - Tray icon: left click shows the window; right click offers **Show window**,
   **Reindex** and **Exit**.
 - Hide on close: the title-bar close button hides to the notification area.
-  **Exit** from the settings or tray menu quits the process.
+  **Exit** in the tray menu quits the process.
 - Optional **Open at sign-in** through a per-user Run entry, with no
   administrator rights required.
-- **Always on top**, **hide when focus is lost**, theme, index mode, hidden items,
-  language, reindex and restart elevated in the settings menu (`Ctrl+,`).
+- In-window **Options page** (`Ctrl+,` or the gear button): Index (source mode,
+  current status, reindex, restart elevated), Exclusions, Results, Appearance
+  (theme, language) and Window (always on top, hide when focus is lost, open at
+  sign-in). The page scrolls and supports mouse, keyboard and UI Automation;
+  Back returns to search.
 
 ### Indexing
 
@@ -61,7 +86,14 @@ All five images are captures of the running application.
   Pictures, Music, Videos and OneDrive.
 - In-memory name/path index with a binary cache under
   `%LOCALAPPDATA%\UnforgettableSearch\index`. The MFT path catches up through the
-  USN journal; the folder cache is reused when present.
+  USN journal; the folder cache is reused when present and its exclusion
+  signature matches.
+- Exclusions: hidden items, system items, excluded folders and single-name
+  wildcard patterns such as `*.tmp` or `node_modules`. Excluded folders and
+  names are pruned during folder scans and filtered out of every search result
+  on both the folder and MFT paths. Changing an exclusion saves `settings.ini`,
+  invalidates the folder cache through its exclusion signature and refreshes
+  the index.
 - The status bar labels the source as **MFT index** or **Folder index**. A
   folder index also says **Refresh to see new files**.
 - Start Menu applications come from the common and per-user Programs folders,
@@ -72,6 +104,8 @@ All five images are captures of the running application.
 - Everything-style query language: terms, quoted phrases, negation, extension,
   path, type, drive, case and wildcard filters. See [Search syntax](#search-syntax).
 - Queries run on a worker thread; the UI thread paints prepared results only.
+- Exclusions from the Options page are applied on top of the query, so excluded
+  items never appear in results.
 - Relevance ordering, a hidden-items toggle, match count and elapsed time in the
   status bar.
 - Query target: under 50 ms. Measured results are in [Performance](#performance).
@@ -84,19 +118,32 @@ All five images are captures of the running application.
   **Start Menu apps** at rest, 280 DIP detail panel and status bar.
 - File details: Kind, Size, Modified, Location. App details: Kind, Shortcut,
   Target, Modified.
+- In-window Options page: index source and status, reindex, restart elevated;
+  exclude hidden or system items; add folders with the native folder picker or
+  remove them; add inline wildcard patterns or remove them; show hidden items;
+  theme; language; always on top; hide when focus is lost; open at sign-in.
+- Result context menu on right click or `Shift+F10` / the Apps key: Open file,
+  Open folder or Run app; Reveal in Explorer; Copy path; Copy name; Exclude
+  parent folder or Exclude this folder; Exclude `*.ext` files; Properties.
+  Entries that do not apply are disabled. Exclusion commands update settings
+  and refresh the index.
 - Real data only. Manrope only. Theme tokens only. Dark, light and
   high-contrast themes; high contrast follows the system palette.
-- English and Spanish, following the system UI language or the settings menu.
-- File actions: open, reveal in Explorer, properties and copy path.
+- English and Spanish, following the system UI language or the Options page.
+- File actions: open, reveal in Explorer, properties, copy path and copy name.
 
 ### Automation and tests
 
 - A window-hosted UI Automation provider exposes the search field, filter chips,
-  result rows, detail actions, title-bar buttons and status line with localized
-  names, control types, bounds and selection/focus state. Status changes are
-  announced through a polite live region.
-- The core suite covers the query parser, matching, index search, cache
-  round-trip, USN record parser, formatting and localization: 56/56 checks pass.
+  result rows, detail actions, title-bar buttons, status line, Options page rows
+  (toggles, actions, pattern field, remove buttons and Back) and result context
+  menu entries (as `MenuItem` controls) with localized names, control types,
+  bounds and selection/focus state. Status changes are announced through a
+  polite live region.
+- The core suite covers the query parser, matching, index search, exclusion
+  normalization/matching/signature, folder-scan filtering, cache round-trip,
+  USN record parser, settings round-trip, formatting and localization: 90/90
+  checks pass.
 - `us_probe.exe` is a developer probe that scans the default folder roots and
   prints query timings without starting the UI.
 
@@ -128,7 +175,7 @@ Run the core suite:
 build\release\bin\us_core_tests.exe
 ```
 
-Expected output: `56 checks, 0 failures`.
+Expected output: `90 checks, 0 failures`.
 
 Launch the application:
 
@@ -156,6 +203,8 @@ UnforgettableSearch.exe [options]
 | `--screenshot <path>` | Save a window screenshot and exit. Parent folders are created if needed. |
 | `--screenshot-delay <ms>` | Wait before taking the screenshot. Default 700 ms; clamped to at least 120 ms. |
 | `--query <text>` | Start with a query in the search field. |
+| `--options` | Open the Options page on launch. |
+| `--context-menu` | Open the selected result's context menu on launch, for screenshot and development checks. |
 | `--dark` | Use the dark theme for this launch. |
 | `--light` | Use the light theme for this launch. |
 | `--english` | Use English for this launch. |
@@ -165,10 +214,12 @@ UnforgettableSearch.exe [options]
 | `--help` | Show the usage message. |
 | `--version` | Show the version. |
 
-Example screenshot run:
+Example screenshot runs:
 
 ```powershell
-build\release\bin\UnforgettableSearch.exe --screenshot build\check.png --query "ext:md" --dark
+build\release\bin\UnforgettableSearch.exe --screenshot build\check.png --query "ext:md" --dark --english
+build\release\bin\UnforgettableSearch.exe --screenshot build\options.png --options --dark --english
+build\release\bin\UnforgettableSearch.exe --screenshot build\menu.png --query "ext:md" --context-menu --dark --english
 ```
 
 `--screenshot` captures the window and exits; it is not an interactive mode.
@@ -212,7 +263,8 @@ drive:c: ext:png
 case:on README
 ```
 
-There are no size or date filters in v1, and file contents are not searched.
+Items removed by Options exclusions never appear in results. There are no size
+or date filters in v0.2.0, and file contents are not searched.
 
 ## Keyboard
 
@@ -227,71 +279,100 @@ There are no size or date filters in v1, and file contents are not searched.
 | `Enter` | Open the selected item. |
 | `Ctrl+Enter` | Reveal the selected item in Explorer. |
 | `Ctrl+Shift+C` | Copy the selected item's path. |
+| `Shift+F10` or the Apps key | Open the selected result's context menu. |
 | `Esc` | Clear the search-field selection, then the query, then hide the window. |
 | `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Select all, copy, cut and paste in the search field. |
 | `Ctrl+R` or `F5` | Reindex. |
 | `Ctrl+Shift+H` | Toggle hidden items. |
-| `Ctrl+,` | Open the settings menu. |
+| `Ctrl+,` | Open the Options page. |
+
+In the Options page:
+
+- `Up` / `Down`, `Tab` / `Shift+Tab`, `PageUp` / `PageDown` and `Home` / `End`
+  move through the rows; `Enter` or `Space` activates the selected row or
+  toggles a switch.
+- `Delete` removes the selected excluded folder or pattern.
+- `F5` or `Ctrl+R` reindexes.
+- `Esc` closes Options and returns to search; **Back** in the header does the
+  same. While editing a pattern, `Enter` adds it and `Esc` cancels the edit
+  without closing the page. Typing, `Backspace`, `Delete`, `Left`/`Right`,
+  `Home`/`End` and `Ctrl+V` edit the pattern field.
+
+With the result context menu open:
+
+- `Up` / `Down` move between enabled entries; `Enter` runs the selected entry.
+- `Esc` or a click outside closes the menu.
 
 ## Architecture
 
 | Area | Path | Responsibility |
 | --- | --- | --- |
-| Core search | `src/core/search` | `FileIndex` (name/path storage), query parser and matcher, `SearchEngine`, `Indexer`, MFT/USN reader, folder scan, Start Menu app index, thread pool. |
+| Core search | `src/core/search` | `FileIndex` (name/path storage), query parser and matcher, `SearchEngine`, `Indexer`, MFT/USN reader, folder scan, exclusion rules (`exclusions.*`), Start Menu app index, thread pool. |
 | Core storage | `src/core/storage` | Settings load/save and the local data paths. |
 | Core text | `src/core/text` | `core::tr` localization, size and date formatting, UTF-8 conversion. |
 | Windows platform | `src/platform/windows` | Elevation and relaunch, per-user sign-in entry, shell open/reveal/properties/clipboard, system theme and high contrast, Win32 error text. |
 | UI | `src/ui` | Direct2D/DirectWrite renderer, theme tokens, shared geometry, icons, title bar, UI Automation provider. |
-| Application | `src/app` | `wWinMain`, single-instance handling, main window, tray, hotkey, settings menu, screenshot capture. |
+| Application | `src/app` | `wWinMain`, single-instance handling, main window, Options page, result context menu, tray, hotkey, screenshot capture. |
 
 Indexing and search run on background workers. The UI thread paints prepared
-results. The detail panel reads basic file metadata (size and timestamps) when
-the selection changes. `tests/` contains the core suite and `tools/probe.cpp`
-is the developer probe.
+results. Exclusions are evaluated in the folder scan and in the search engine,
+not only in the window. Changing exclusions rewrites the folder cache signature
+and refreshes the index. The detail panel reads basic file metadata (size and
+timestamps) when the selection changes. `tests/` contains the core suite and
+`tools/probe.cpp` is the developer probe.
 
 ## Privacy
 
 - The index stores names, paths and basic file attributes. Search never reads
   file contents. The detail panel reads size and timestamps on demand, and the
   app index resolves Start Menu shortcuts to their targets.
-- The index cache and `settings.ini` stay under
-  `%LOCALAPPDATA%\UnforgettableSearch`.
+- The index cache, exclusion signature and `settings.ini` stay under
+  `%LOCALAPPDATA%\UnforgettableSearch`. Exclusion folders and patterns are saved
+  in `settings.ini`.
 - No telemetry, no network calls, no accounts. Nothing leaves the PC.
 - Elevation is opt-in. The executable starts as `asInvoker`; **Restart elevated**
   asks for administrator rights through UAC so the MFT path can run.
 
 ## Performance
 
-Measured on 2026-12-15 in this non-elevated environment, using the folder index:
+Measured on 2026-12-16 in this non-elevated environment, using the folder index:
 
 | Measurement | Result |
 | --- | --- |
 | Indexed items in the app's folder cache | 227,439 |
 | `ext:md` matches in the app | 4,077 |
-| `ext:md` in the app | 1.6–8.4 ms across the captures above (8.4 ms worst observed) |
-| Entries from a fresh `us_probe` scan | 219,804 |
-| `ext:md` via `us_probe` | 4,074 matches in 0.85–2.41 ms |
-| `ext:png` via `us_probe` | 2,578 matches in 1.29–1.33 ms |
-| `path:Downloads ext:md` via `us_probe` | 2,571 matches in 14.34–15.78 ms |
-| Core checks | 56/56 pass |
+| `ext:md` in the app | 2.7–3.6 ms across the captures above (3.6 ms worst observed) |
+| Entries from a fresh `us_probe` scan | 219,843–219,848 |
+| `ext:md` via `us_probe` | 4,077 matches in 1.52–1.79 ms |
+| `ext:png` via `us_probe` | 2,594–2,599 matches in 1.34–1.36 ms |
+| `path:Downloads ext:md` via `us_probe` | 2,571 matches in 13.34–13.67 ms |
+| Core checks | 90/90 pass |
 
 The probe ranges cover two runs, because query latency moves between runs. The
-app cache and the fresh probe scan differ slightly because the cache was built
-before some files changed. The target is under 50 ms per query. These are
-single-machine numbers, not a general benchmark; index size, storage and the
-elevation path change the result. No MFT timing is claimed here because the
-elevated path could not be exercised in this environment.
+Options captures applied exclusions (hidden items, one folder and two patterns)
+and reduced the folder index to 59,460 items in that capture. The app cache and
+the fresh probe scan differ slightly because the cache was built before some
+files changed. The target is under 50 ms per query. These are single-machine
+numbers, not a general benchmark; index size, storage and the elevation path
+change the result. No MFT timing is claimed here because the elevated path
+could not be exercised in this environment.
 
 ## Accessibility
 
 - Every core action has a keyboard path: summoning, filtering, navigating,
-  opening, revealing, copying a path, editing the query, reindexing, toggling
-  hidden items, opening settings and hiding the window.
+  opening, revealing, copying path and name, editing the query, opening and
+  navigating the Options page, changing exclusions and patterns, opening and
+  running context menu entries, reindexing, toggling hidden items, opening
+  settings and hiding the window.
 - The UI Automation provider exposes the search field, filter chips, result
-  rows, detail actions, title-bar buttons and status line with localized names,
-  control types, bounds and selection/focus state. It implements Invoke, Toggle,
-  RangeValue, SelectionItem, Scroll and Value patterns, and publishes status
-  changes through a polite live region.
+  rows, detail actions, title-bar buttons, status line, Options page rows and
+  context menu entries with localized names, control types, bounds and
+  selection/focus state. It implements Invoke, Toggle, RangeValue,
+  SelectionItem, Scroll and Value patterns, and publishes status changes
+  through a polite live region.
+- Options toggles expose TogglePattern; the pattern field exposes ValuePattern
+  and SetValue; context menu entries publish as `MenuItem` controls and support
+  Invoke.
 - Keyboard focus is visible and uses the accent token.
 - Dark, light and high-contrast themes come from the theme system; high contrast
   uses the system palette through `GetSysColor`.
@@ -304,16 +385,20 @@ elevated path could not be exercised in this environment.
 - **MFT elevation path not exercised.** The MFT/USN code is implemented and
   unit-tested at the parser and record level, but this non-elevated environment
   could not run the elevated path. The folder index is the verified path in
-  v0.1.0.
+  v0.2.0.
 - **Folder index is a snapshot.** Without elevation there is no USN journal
   following; press `Ctrl+R` or `F5`, or choose **Reindex**, to see new files. The
-  status bar says so.
+  status bar says so. Changing an exclusion also refreshes the index.
+- **Exclusion limits.** Up to 32 excluded folders and 32 excluded patterns are
+  stored; the Options page reports the limit instead of silently dropping an
+  entry.
 - **No size or date filters, and no content search.** The index is names and
   paths, not file contents.
-- **No installer, code signing or auto-update in v1.** Run the executable from
-  the build output.
-- **No automated UI suite in v0.1.0.** The 56 checks cover the core; UI behavior
-  is verified by building and inspecting real screenshots.
+- **No installer, code signing or auto-update in v0.2.0.** Run the executable
+  from the build output.
+- **No committed UI test harness in v0.2.0.** The 90 committed checks cover the
+  core; Options page and context menu behavior were exercised against the
+  running app with mouse, keyboard and UI Automation during verification.
 - **License selection is pending.** See [LICENSE](LICENSE).
 
 ## Documentation

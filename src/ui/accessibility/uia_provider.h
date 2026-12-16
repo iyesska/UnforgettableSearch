@@ -22,6 +22,7 @@ enum class UiaRole {
     Text,
     Scroll,
     Edit,
+    MenuItem,
 };
 
 /// One node in the snapshot that the main window publishes to UI Automation.

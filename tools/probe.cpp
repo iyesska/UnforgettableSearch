@@ -48,7 +48,7 @@ int wmain() {
 
     const auto started = std::chrono::steady_clock::now();
     const auto scan = uf::core::search::scan_folders(
-        index, roots, [] { return false; },
+        index, roots, uf::core::search::ExclusionRules{}, [] { return false; },
         [](std::uint64_t files, std::uint64_t folders, const std::wstring& current) {
             if ((files + folders) % 50000 < 2048) {
                 std::wprintf(L"  scanned %llu files, %llu folders — %s\n",

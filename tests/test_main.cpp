@@ -1,6 +1,9 @@
 #include "core/search/index.h"
+#include "core/search/exclusions.h"
+#include "core/search/folder_index.h"
 #include "core/search/mft.h"
 #include "core/search/query.h"
+#include "core/storage/settings.h"
 #include "core/text/format.h"
 #include "core/text/localization.h"
 
@@ -10,6 +13,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -144,6 +148,148 @@ void test_index_search() {
     CHECK(file_named_results.items.empty());
 }
 
+void test_exclusions() {
+    using namespace uf::core::search;
+    CHECK(normalize_exclusion_folder(L"C:/Users/Ada/Documents/") ==
+          L"c:\\users\\ada\\documents");
+    CHECK(normalize_exclusion_folder(L"\"C:\\Users\\Ada\\Documents\"") ==
+          L"c:\\users\\ada\\documents");
+    CHECK(normalize_exclusion_folder(L"relative\\path").empty());
+    CHECK(normalize_exclusion_pattern(L"*.TMP") == L"*.tmp");
+    CHECK(normalize_exclusion_pattern(L"node_modules") == L"node_modules");
+    CHECK(normalize_exclusion_pattern(L"src\\*.tmp").empty());
+
+    uf::core::Settings settings;
+    settings.excluded_folders = { L"C:\\Users\\Ada\\Documents",
+                                  L"C:/Users/Ada/Documents/" };
+    settings.excluded_patterns = { L"*.tmp", L"node_modules", L"*.TMP" };
+    settings.exclude_hidden = true;
+    const ExclusionRules rules = exclusion_rules(settings);
+    CHECK(rules.folders.size() == 1);
+    CHECK(rules.patterns.size() == 2);
+    CHECK(rules.hidden);
+    CHECK(path_is_excluded(L"C:\\Users\\Ada\\Documents\\Annual Report.pdf", rules));
+    CHECK(path_is_excluded(L"C:\\Users\\Ada\\Documents", rules));
+    CHECK(!path_is_excluded(L"C:\\Users\\Ada\\DocumentsX\\Annual Report.pdf", rules));
+    CHECK(name_is_excluded(L"scratch.tmp", rules));
+    CHECK(!name_is_excluded(L"scratch.txt", rules));
+    CHECK(item_is_excluded(L"secret.txt", L"C:\\Users\\Ada\\secret.txt", true, false, rules));
+    CHECK(!item_is_excluded(L"notes.txt", L"C:\\Other\\notes.txt", false, false, rules));
+
+    ExclusionRules reordered = rules;
+    std::reverse(reordered.patterns.begin(), reordered.patterns.end());
+    CHECK(exclusion_signature(reordered) == exclusion_signature(rules));
+
+    FileIndex index;
+    fill_index(index);
+    const Query report = parse_query(L"report");
+    const SearchResults none =
+        index.Search(report, Filter::All, SortMode::Relevance, 10, false, 20, rules);
+    CHECK(none.items.empty());
+    CHECK(none.total_matches == 0);
+
+    ExclusionRules pattern_only;
+    pattern_only.patterns = { L"*.pdf" };
+    const SearchResults docx =
+        index.Search(report, Filter::All, SortMode::Relevance, 10, false, 21, pattern_only);
+    CHECK(docx.items.size() == 1);
+    CHECK(!docx.items.empty() && docx.items[0].name == L"Draft Report.docx");
+
+    ExclusionRules hidden_only;
+    hidden_only.hidden = true;
+    const Query secret = parse_query(L"secret");
+    const SearchResults hidden =
+        index.Search(secret, Filter::All, SortMode::Relevance, 10, true, 22, hidden_only);
+    CHECK(hidden.items.empty());
+
+    ExclusionRules ancestor;
+    ancestor.patterns = { L"ada" };
+    const Query everything = parse_query(L"report");
+    const SearchResults under_ada =
+        index.Search(everything, Filter::All, SortMode::Relevance, 10, false, 23, ancestor);
+    CHECK(under_ada.items.empty());
+
+    ExclusionRules drive_root;
+    drive_root.folders = { normalize_exclusion_folder(L"C:\\") };
+    CHECK(drive_root.folders.size() == 1 &&
+          drive_root.folders[0] == L"c:\\");
+    CHECK(path_is_excluded(L"C:\\Users\\Ada\\Documents\\Annual Report.pdf", drive_root));
+}
+
+void test_exclusion_settings_roundtrip() {
+    wchar_t temporary_path[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temporary_path);
+    const std::wstring path =
+        std::wstring(temporary_path) + L"unforgettable-search-settings-test.ini";
+    uf::core::Settings settings;
+    settings.exclude_hidden = true;
+    settings.exclude_system = true;
+    settings.excluded_folders = { L"C:\\Users\\Ada\\Cache" };
+    settings.excluded_patterns = { L"*.tmp", L"node_modules" };
+    uf::core::save_settings(path, settings);
+    const uf::core::Settings loaded = uf::core::load_settings(path);
+    CHECK(loaded.exclude_hidden);
+    CHECK(loaded.exclude_system);
+    CHECK(loaded.excluded_folders.size() == 1 &&
+          loaded.excluded_folders[0] == L"C:\\Users\\Ada\\Cache");
+    CHECK(loaded.excluded_patterns.size() == 2 &&
+          loaded.excluded_patterns[0] == L"*.tmp" &&
+          loaded.excluded_patterns[1] == L"node_modules");
+    DeleteFileW(path.c_str());
+}
+
+void test_folder_scan_exclusions() {
+    using namespace uf::core::search;
+    wchar_t temporary_path[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temporary_path);
+    const std::wstring root = std::wstring(temporary_path) + L"us-exclude-test-" +
+                              std::to_wstring(GetCurrentProcessId());
+    const std::wstring keep = root + L"\\keep";
+    const std::wstring skip = root + L"\\skip";
+    CreateDirectoryW(root.c_str(), nullptr);
+    CreateDirectoryW(keep.c_str(), nullptr);
+    CreateDirectoryW(skip.c_str(), nullptr);
+    const auto touch = [](const std::wstring& file) {
+        HANDLE handle = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+        }
+    };
+    const std::wstring notes = keep + L"\\notes.txt";
+    const std::wstring scratch = keep + L"\\scratch.tmp";
+    const std::wstring report = skip + L"\\hidden-report.pdf";
+    touch(notes);
+    touch(scratch);
+    touch(report);
+
+    FileIndex index;
+    ExclusionRules rules;
+    rules.patterns = { L"*.tmp" };
+    rules.folders = { normalize_exclusion_folder(skip) };
+    const FolderScanResult result =
+        scan_folders(index, { root }, rules, [] { return false; }, {});
+    index.FinalizePaths();
+    CHECK(result.files == 1);
+    CHECK(result.excluded == 2);
+    const Query query = parse_query(L"notes");
+    const SearchResults results =
+        index.Search(query, Filter::All, SortMode::Relevance, 10, false, 1, rules);
+    CHECK(results.items.size() == 1);
+    CHECK(!results.items.empty() && results.items[0].name == L"notes.txt");
+    const Query report_query = parse_query(L"report");
+    const SearchResults report_results =
+        index.Search(report_query, Filter::All, SortMode::Relevance, 10, false, 2, rules);
+    CHECK(report_results.items.empty());
+
+    DeleteFileW(notes.c_str());
+    DeleteFileW(scratch.c_str());
+    DeleteFileW(report.c_str());
+    RemoveDirectoryW(keep.c_str());
+    RemoveDirectoryW(skip.c_str());
+    RemoveDirectoryW(root.c_str());
+}
+
 void test_cache_roundtrip() {
     using namespace uf::core::search;
     FileIndex index;
@@ -222,6 +368,9 @@ int main() {
     test_query_parser();
     test_matching();
     test_index_search();
+    test_exclusions();
+    test_exclusion_settings_roundtrip();
+    test_folder_scan_exclusions();
     test_cache_roundtrip();
     test_usn_parser();
     test_format_and_localization();

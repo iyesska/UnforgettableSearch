@@ -1,6 +1,7 @@
 #include "app/main_window.h"
 
 #include "app/app_resources.h"
+#include "core/search/exclusions.h"
 #include "core/search/folder_index.h"
 #include "core/text/format.h"
 #include "core/text/localization.h"
@@ -17,6 +18,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <shobjidl.h>
 #include <uiautomation.h>
 #include <wincodec.h>
 #include <windowsx.h>
@@ -53,6 +55,7 @@ constexpr wchar_t kWindowTitle[] = L"Unforgettable Search";
 constexpr UINT kResultsMessage = WM_APP + 1;
 constexpr UINT kShowMessage = WM_APP + 2;
 constexpr UINT kTrayMessage = WM_APP + 3;
+constexpr UINT kUiMenuCommandMessage = WM_APP + 4;
 
 constexpr UINT_PTR kSearchTimer = 1;
 constexpr UINT_PTR kStatusTimer = 2;
@@ -136,6 +139,101 @@ bool same_text(std::wstring_view left, std::wstring_view right) {
                                 static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
 }
 
+std::wstring trim_copy(std::wstring_view text) {
+    while (!text.empty() && std::iswspace(text.front()) != 0) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && std::iswspace(text.back()) != 0) {
+        text.remove_suffix(1);
+    }
+    return std::wstring(text);
+}
+
+std::wstring clean_folder_path(std::wstring_view path) {
+    std::wstring text = trim_copy(path);
+    if (text.size() >= 2 &&
+        ((text.front() == L'"' && text.back() == L'"') ||
+         (text.front() == L'\'' && text.back() == L'\''))) {
+        text = text.substr(1, text.size() - 2);
+    }
+    for (wchar_t& character : text) {
+        if (character == L'/') {
+            character = L'\\';
+        }
+    }
+    if (text.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+        text = L"\\\\" + text.substr(8);
+    } else if (text.rfind(L"\\\\?\\", 0) == 0) {
+        text = text.substr(4);
+    }
+    while (text.size() > 3 && text.back() == L'\\') {
+        text.pop_back();
+    }
+    return text;
+}
+
+std::wstring extension_of(std::wstring_view name) {
+    const std::size_t dot = name.find_last_of(L'.');
+    if (dot == std::wstring_view::npos || dot == 0 || dot + 1 >= name.size()) {
+        return {};
+    }
+    std::wstring extension(name.substr(dot + 1));
+    for (wchar_t& character : extension) {
+        character = static_cast<wchar_t>(std::towlower(character));
+    }
+    if (extension.size() > 24) {
+        return {};
+    }
+    for (wchar_t character : extension) {
+        if (character == L'*' || character == L'?' || character == L'\\' || character == L'/') {
+            return {};
+        }
+    }
+    return extension;
+}
+
+std::wstring index_mode_label(core::IndexMode mode) {
+    switch (mode) {
+    case core::IndexMode::Mft:
+        return core::tr(L"MFT index");
+    case core::IndexMode::Folders:
+        return core::tr(L"Folder index");
+    case core::IndexMode::Auto:
+    default:
+        return core::tr(L"Automatic");
+    }
+}
+
+std::wstring theme_mode_label(core::ThemeMode mode) {
+    switch (mode) {
+    case core::ThemeMode::Dark:
+        return core::tr(L"Dark theme");
+    case core::ThemeMode::Light:
+        return core::tr(L"Light theme");
+    case core::ThemeMode::System:
+    default:
+        return core::tr(L"Follow system");
+    }
+}
+
+std::wstring language_mode_label(core::Language language) {
+    switch (language) {
+    case core::Language::English:
+        return L"English";
+    case core::Language::Spanish:
+        return L"Espa\u00f1ol";
+    case core::Language::System:
+    default:
+        return core::tr(L"System");
+    }
+}
+
+D2D1_RECT_F option_remove_rect(D2D1_RECT_F row_rect) {
+    const float size = 26.0f;
+    const float top = row_rect.top + (ui::rect_height(row_rect) - size) * 0.5f;
+    return D2D1::RectF(row_rect.right - 10.0f - size, top, row_rect.right - 10.0f, top + size);
+}
+
 std::wstring phase_text(uf::core::search::IndexProgress::Phase phase) {
     using Phase = uf::core::search::IndexProgress::Phase;
     switch (phase) {
@@ -168,8 +266,9 @@ bool progress_changed(const uf::core::search::IndexProgress& left,
 }
 
 D2D1_POINT_2F client_point(HWND window, LPARAM lparam, float scale) {
-    POINT point{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
-    ScreenToClient(window, &point);
+    (void)window;
+    // Mouse message coordinates are already relative to the client area.
+    const POINT point{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
     return D2D1::Point2F(static_cast<float>(point.x) / scale,
                          static_cast<float>(point.y) / scale);
 }
@@ -295,7 +394,8 @@ bool MainWindow::Initialize(std::wstring& error) {
 
     uia_ready_ = uia_.Initialize(
         window_, [this] { return UiaSnapshot(); }, [this](std::wstring_view key) { UiaInvoke(key); },
-        [](std::wstring_view, double) {}, [](std::wstring_view, bool) {},
+        [](std::wstring_view, double) {},
+        [this](std::wstring_view key, bool) { UiaInvoke(key); },
         [this](std::wstring_view key) { UiaFocus(key); },
         [this](std::wstring_view key, std::wstring_view text) { UiaSetText(key, text); });
 
@@ -312,6 +412,21 @@ bool MainWindow::Initialize(std::wstring& error) {
         SubmitSearch();
     }
     RebuildRows();
+    if (options_.open_options) {
+        OpenOptions();
+    }
+    if (options_.open_context_menu) {
+        menu_screenshot_pending_ = true;
+        for (std::size_t index = 0; index < rows_.size(); ++index) {
+            if (!rows_[index].header) {
+                menu_screenshot_pending_ = false;
+                SelectRow(static_cast<int>(index));
+                const D2D1_RECT_F rect = RowRect(index);
+                OpenResultMenu(D2D1::Point2F(rect.left + 64.0f, rect.bottom - 4.0f));
+                break;
+            }
+        }
+    }
     return true;
 }
 
@@ -518,6 +633,12 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             hover_clear_ = false;
             hover_gear_ = false;
             hover_action_ = -1;
+            hover_options_back_ = false;
+            hover_edit_add_ = false;
+            option_hover_ = -1;
+            pressed_options_back_ = false;
+            pressed_options_add_ = false;
+            option_pressed_ = -1;
             if (settings_.hide_on_focus_loss && !screenshot_pending_ && IsWindowVisible(window_)) {
                 SetTimer(window_, kHideTimer, 160, nullptr);
             }
@@ -555,6 +676,36 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         bool changed = false;
         if (title_bar_.OnMouseMove(point.x, point.y)) {
             changed = true;
+        }
+        if (screen_ == Screen::Options) {
+            const bool back = ui::contains(OptionsBackRect(), point);
+            if (back != hover_options_back_) {
+                hover_options_back_ = back;
+                changed = true;
+            }
+            const int row = OptionsHitTest(point.x, point.y);
+            if (row != option_hover_) {
+                option_hover_ = row;
+                changed = true;
+            }
+            bool add = false;
+            if (row >= 0 && static_cast<std::size_t>(row) < option_rows_.size() &&
+                option_rows_[static_cast<std::size_t>(row)].kind == OptionRow::Kind::Edit) {
+                add = ui::contains(OptionsEditAddRect(), point);
+            }
+            if (add != hover_edit_add_) {
+                hover_edit_add_ = add;
+                changed = true;
+            }
+            if (changed) {
+                InvalidateRect(window_, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT track{};
+            track.cbSize = sizeof(track);
+            track.dwFlags = TME_LEAVE;
+            track.hwndTrack = window_;
+            TrackMouseEvent(&track);
+            return 0;
         }
         const bool gear = ui::contains(GearRect(), point);
         if (gear != hover_gear_) {
@@ -630,13 +781,20 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         hover_clear_ = false;
         hover_gear_ = false;
         hover_action_ = -1;
+        hover_options_back_ = false;
+        hover_edit_add_ = false;
+        option_hover_ = -1;
         InvalidateRect(window_, nullptr, FALSE);
         return 0;
 
     case WM_CAPTURECHANGED:
-        if (pressed_clear_ || pressed_action_ >= 0) {
+        if (pressed_clear_ || pressed_action_ >= 0 || pressed_options_back_ ||
+            pressed_options_add_ || option_pressed_ >= 0) {
             pressed_clear_ = false;
             pressed_action_ = -1;
+            pressed_options_back_ = false;
+            pressed_options_add_ = false;
+            option_pressed_ = -1;
             InvalidateRect(window_, nullptr, FALSE);
         }
         return 0;
@@ -654,8 +812,63 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         if (title_bar_.OnMouseDown(point.x, point.y)) {
             return 0;
         }
+        if (screen_ == Screen::Options) {
+            if (ui::contains(GearRect(), point)) {
+                CloseOptions();
+                return 0;
+            }
+            if (ui::contains(OptionsBackRect(), point)) {
+                pressed_options_back_ = true;
+                SetCapture(window_);
+                InvalidateRect(window_, nullptr, FALSE);
+                return 0;
+            }
+            const int row_index = OptionsHitTest(point.x, point.y);
+            if (row_index >= 0 && static_cast<std::size_t>(row_index) < option_rows_.size()) {
+                const OptionRow& row = option_rows_[static_cast<std::size_t>(row_index)];
+                focus_ = FocusTarget::Options;
+                if (row.kind == OptionRow::Kind::Edit) {
+                    option_selected_ = row_index;
+                    if (ui::contains(OptionsEditAddRect(), point)) {
+                        if (!core::search::normalize_exclusion_pattern(options_edit_text_).empty()) {
+                            pressed_options_add_ = true;
+                            option_pressed_ = row_index;
+                            SetCapture(window_);
+                            InvalidateRect(window_, nullptr, FALSE);
+                        }
+                    } else if (row.enabled) {
+                        BeginPatternEdit();
+                    }
+                    InvalidateRect(window_, nullptr, FALSE);
+                    return 0;
+                }
+                if (options_editing_) {
+                    CancelPatternEdit();
+                }
+                if (row.enabled && row.action != OptionAction::None) {
+                    option_selected_ = row_index;
+                    const bool remove_action = row.action == OptionAction::RemoveFolder ||
+                                               row.action == OptionAction::RemovePattern;
+                    if (!remove_action ||
+                        ui::contains(option_remove_rect(OptionsRowRect(
+                                         static_cast<std::size_t>(row_index))),
+                                     point)) {
+                        option_pressed_ = row_index;
+                        SetCapture(window_);
+                    }
+                    InvalidateRect(window_, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            if (options_editing_) {
+                CancelPatternEdit();
+            }
+            focus_ = FocusTarget::Options;
+            InvalidateRect(window_, nullptr, FALSE);
+            return 0;
+        }
         if (ui::contains(GearRect(), point)) {
-            OpenMenu();
+            OpenOptions();
             return 0;
         }
         if (ui::contains(SearchRect(), point)) {
@@ -712,10 +925,53 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         const D2D1_POINT_2F point = client_point(window_, lparam, DipScale());
         const bool was_clear = pressed_clear_;
         const int was_action = pressed_action_;
+        const bool was_options_back = pressed_options_back_;
+        const bool was_options_add = pressed_options_add_;
+        const int was_option = option_pressed_;
         if (GetCapture() == window_) {
             ReleaseCapture();
         }
         if (title_bar_.OnMouseUp(point.x, point.y)) {
+            return 0;
+        }
+        if (was_options_back) {
+            pressed_options_back_ = false;
+            if (ui::contains(OptionsBackRect(), point)) {
+                CloseOptions();
+            }
+            InvalidateRect(window_, nullptr, FALSE);
+            return 0;
+        }
+        if (was_options_add || was_option >= 0) {
+            pressed_options_add_ = false;
+            option_pressed_ = -1;
+            if (was_options_add) {
+                if (was_option >= 0 &&
+                    static_cast<std::size_t>(was_option) < option_rows_.size() &&
+                    option_rows_[static_cast<std::size_t>(was_option)].kind ==
+                        OptionRow::Kind::Edit &&
+                    ui::contains(OptionsEditAddRect(), point)) {
+                    CommitPatternEdit();
+                }
+                InvalidateRect(window_, nullptr, FALSE);
+                return 0;
+            }
+            if (was_option >= 0 && static_cast<std::size_t>(was_option) < option_rows_.size()) {
+                const OptionRow row = option_rows_[static_cast<std::size_t>(was_option)];
+                if (OptionsHitTest(point.x, point.y) == was_option) {
+                    if (row.action == OptionAction::RemoveFolder ||
+                        row.action == OptionAction::RemovePattern) {
+                        if (ui::contains(option_remove_rect(
+                                             OptionsRowRect(static_cast<std::size_t>(was_option))),
+                                         point)) {
+                            InvokeOptionAction(row);
+                        }
+                    } else if (row.action != OptionAction::None) {
+                        InvokeOptionAction(row);
+                    }
+                }
+            }
+            InvalidateRect(window_, nullptr, FALSE);
             return 0;
         }
         if (was_clear) {
@@ -746,6 +1002,9 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
     }
 
     case WM_LBUTTONDBLCLK: {
+        if (screen_ == Screen::Options) {
+            return 0;
+        }
         const D2D1_POINT_2F point = client_point(window_, lparam, DipScale());
         if (ui::contains(SearchRect(), point)) {
             SelectAll();
@@ -764,8 +1023,46 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
     }
 
+    case WM_RBUTTONUP: {
+        const D2D1_POINT_2F point = client_point(window_, lparam, DipScale());
+        if (menu_open_) {
+            CloseMenu();
+            return 0;
+        }
+        if (screen_ != Screen::Search) {
+            return 0;
+        }
+        const D2D1_RECT_F body = ListBodyRect();
+        if (ui::contains(body, point)) {
+            const int local = static_cast<int>((point.y - body.top) / ui::kRowHeight);
+            const int candidate = scroll_rows_ + local;
+            if (candidate >= 0 && static_cast<std::size_t>(candidate) < rows_.size() &&
+                !rows_[static_cast<std::size_t>(candidate)].header) {
+                focus_ = FocusTarget::Results;
+                SelectRow(candidate);
+                OpenResultMenu(D2D1::Point2F(point.x + 4.0f, point.y + 4.0f));
+            }
+        }
+        return 0;
+    }
+
     case WM_MOUSEWHEEL: {
-        if (menu_open_ || rows_.empty()) {
+        if (menu_open_) {
+            return 0;
+        }
+        if (screen_ == Screen::Options) {
+            wheel_remainder_ += GET_WHEEL_DELTA_WPARAM(wparam);
+            const int lines = wheel_remainder_ / WHEEL_DELTA;
+            wheel_remainder_ -= lines * WHEEL_DELTA;
+            if (lines == 0) {
+                return 0;
+            }
+            const int step = static_cast<int>(ui::kOptionsRowHeight) * 3;
+            options_scroll_ = std::clamp(options_scroll_ - lines * step, 0, OptionsMaxScroll());
+            InvalidateRect(window_, nullptr, FALSE);
+            return 0;
+        }
+        if (rows_.empty()) {
             return 0;
         }
         wheel_remainder_ += GET_WHEEL_DELTA_WPARAM(wparam);
@@ -790,7 +1087,7 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         break;
 
     case WM_SYSKEYDOWN:
-        if (wparam == VK_RETURN && SelectedItem() != nullptr) {
+        if (wparam == VK_RETURN && screen_ == Screen::Search && SelectedItem() != nullptr) {
             ActivateSelected(false, true, true);
             return 0;
         }
@@ -807,7 +1104,8 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         } else if (wparam == kStatusTimer) {
             RefreshStatus();
         } else if (wparam == kCaretTimer) {
-            if (active_ && focus_ == FocusTarget::Search) {
+            if (active_ && (focus_ == FocusTarget::Search ||
+                            (focus_ == FocusTarget::Options && options_editing_))) {
                 caret_visible_ = !caret_visible_;
                 InvalidateRect(window_, nullptr, FALSE);
             } else if (!caret_visible_) {
@@ -843,6 +1141,13 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
     case kShowMessage:
         ShowLauncher();
         return 0;
+
+    case kUiMenuCommandMessage: {
+        const MenuCommand command = static_cast<MenuCommand>(static_cast<int>(wparam));
+        CloseMenu();
+        RunMenuCommand(command);
+        return 0;
+    }
 
     case kTrayMessage:
         switch (LOWORD(lparam)) {
@@ -926,6 +1231,10 @@ void MainWindow::Layout() {
     const int max_scroll = std::max(0, static_cast<int>(rows_.size()) - visible);
     scroll_rows_ = std::clamp(scroll_rows_, 0, max_scroll);
     EnsureSelectionVisible();
+    options_scroll_ = std::clamp(options_scroll_, 0, OptionsMaxScroll());
+    if (screen_ == Screen::Options) {
+        EnsureOptionsVisible();
+    }
 }
 
 float MainWindow::DipScale() const {
@@ -1019,25 +1328,148 @@ D2D1_RECT_F MainWindow::GearRect() const {
     return D2D1::RectF(right - 30.0f, 8.0f, right, 38.0f);
 }
 
+D2D1_RECT_F MainWindow::OptionsRect() const {
+    const float width = std::max(1.0f, renderer_.width());
+    const float height = std::max(1.0f, renderer_.height());
+    const float content_width =
+        std::min(ui::kOptionsMaxWidth,
+                 std::max(240.0f, width - ui::kOptionsSidePadding * 2.0f));
+    const float left = (width - content_width) * 0.5f;
+    const float top = ui::kTitleBarHeight;
+    return D2D1::RectF(left, top, left + content_width,
+                       std::max(top, height - ui::kStatusBarHeight));
+}
+
+D2D1_RECT_F MainWindow::OptionsListRect() const {
+    const D2D1_RECT_F options = OptionsRect();
+    const float top = options.top + ui::kOptionsHeaderHeight;
+    return D2D1::RectF(options.left, top, options.right,
+                       std::max(top, options.bottom - 6.0f));
+}
+
+D2D1_RECT_F MainWindow::OptionsBackRect() const {
+    const D2D1_RECT_F options = OptionsRect();
+    const float top = options.top + (ui::kOptionsHeaderHeight - ui::kOptionsBackSize) * 0.5f;
+    return D2D1::RectF(options.left + 6.0f, top, options.left + 6.0f + ui::kOptionsBackSize,
+                       top + ui::kOptionsBackSize);
+}
+
+float MainWindow::OptionRowHeight(const OptionRow& row) const {
+    switch (row.kind) {
+    case OptionRow::Kind::Heading:
+        return ui::kOptionsHeadingHeight;
+    case OptionRow::Kind::Edit:
+        return 40.0f;
+    case OptionRow::Kind::Text:
+        return row.action != OptionAction::None ? ui::kOptionsRowHeight : 32.0f;
+    case OptionRow::Kind::Action:
+    case OptionRow::Kind::Toggle:
+    default:
+        return ui::kOptionsRowHeight;
+    }
+}
+
+D2D1_RECT_F MainWindow::OptionsRowRect(std::size_t index) const {
+    if (index >= option_rows_.size()) {
+        return {};
+    }
+    const D2D1_RECT_F list = OptionsListRect();
+    float y = list.top - static_cast<float>(options_scroll_);
+    for (std::size_t cursor = 0; cursor < index; ++cursor) {
+        y += OptionRowHeight(option_rows_[cursor]);
+    }
+    const float height = OptionRowHeight(option_rows_[index]);
+    return D2D1::RectF(list.left + 8.0f, y, list.right - 16.0f, y + height);
+}
+
+D2D1_RECT_F MainWindow::OptionsEditAddRect() const {
+    for (std::size_t index = 0; index < option_rows_.size(); ++index) {
+        if (option_rows_[index].kind != OptionRow::Kind::Edit) {
+            continue;
+        }
+        const D2D1_RECT_F row = OptionsRowRect(index);
+        const float field_top = row.top + 4.0f;
+        const float field_bottom = row.bottom - 4.0f;
+        return D2D1::RectF(row.right - 2.0f - 8.0f - ui::kOptionsAddButtonWidth,
+                           field_top + 2.0f, row.right - 2.0f - 4.0f, field_bottom - 2.0f);
+    }
+    return {};
+}
+
+int MainWindow::OptionsHitTest(float x, float y) const {
+    const D2D1_RECT_F list = OptionsListRect();
+    if (!ui::contains(list, x, y)) {
+        return -1;
+    }
+    float top = list.top - static_cast<float>(options_scroll_);
+    for (std::size_t index = 0; index < option_rows_.size(); ++index) {
+        const float height = OptionRowHeight(option_rows_[index]);
+        if (y >= top && y < top + height) {
+            return static_cast<int>(index);
+        }
+        top += height;
+    }
+    return -1;
+}
+
+int MainWindow::OptionsMaxScroll() const {
+    float total = 0.0f;
+    for (const OptionRow& row : option_rows_) {
+        total += OptionRowHeight(row);
+    }
+    const float visible = ui::rect_height(OptionsListRect());
+    return std::max(0, static_cast<int>(std::ceil(total - visible)));
+}
+
 D2D1_RECT_F MainWindow::MenuRect() const {
     float height = ui::kMenuPadding * 2.0f;
     for (const MenuEntry& entry : menu_entries_) {
         if (entry.heading) {
-            height += ui::kMenuLauncherHeadingHeight;
+            height += menu_heading_height_;
         } else if (entry.separator) {
             height += ui::kMenuSeparator;
         } else {
-            height += ui::kMenuLauncherRowHeight;
+            height += menu_row_height_;
         }
     }
-    const float width = ui::kMenuLauncherWidth;
-    const float right = std::max(1.0f, renderer_.width()) - ui::kMenuEdgeMargin;
+    const float width = menu_width_;
+    const float margin = ui::kMenuEdgeMargin;
+    if (menu_context_) {
+        const float max_left = std::max(margin, renderer_.width() - width - margin);
+        float left = std::clamp(menu_anchor_.x, margin, max_left);
+        float top = menu_anchor_.y;
+        if (top + height > renderer_.height() - margin) {
+            top = std::max(margin, menu_anchor_.y - height);
+        }
+        return D2D1::RectF(left, top, left + width, top + height);
+    }
+    const float right = std::max(1.0f, renderer_.width()) - margin;
     float top = GearRect().bottom + ui::kMenuPadding;
-    const float bottom_margin = ui::kStatusBarHeight + ui::kMenuEdgeMargin;
+    const float bottom_margin = ui::kStatusBarHeight + margin;
     if (top + height > renderer_.height() - bottom_margin) {
-        top = std::max(ui::kMenuEdgeMargin, renderer_.height() - bottom_margin - height);
+        top = std::max(margin, renderer_.height() - bottom_margin - height);
     }
     return D2D1::RectF(right - width, top, right, top + height);
+}
+
+D2D1_RECT_F MainWindow::MenuRowRect(std::size_t index) const {
+    const D2D1_RECT_F rect = MenuRect();
+    float top = rect.top + ui::kMenuPadding;
+    for (std::size_t entry_index = 0; entry_index < menu_entries_.size(); ++entry_index) {
+        const MenuEntry& entry = menu_entries_[entry_index];
+        float height = menu_row_height_;
+        if (entry.heading) {
+            height = menu_heading_height_;
+        } else if (entry.separator) {
+            height = ui::kMenuSeparator;
+        }
+        if (entry_index == index) {
+            return D2D1::RectF(rect.left + ui::kMenuPadding, top, rect.right - ui::kMenuPadding,
+                               top + height);
+        }
+        top += height;
+    }
+    return {};
 }
 
 D2D1_RECT_F MainWindow::DetailActionRect(int index) const {
@@ -1141,10 +1573,14 @@ void MainWindow::Paint() {
     }
     title_bar_.Paint(renderer_, theme_, maximized_ || IsZoomed(window_) != FALSE, active_);
     PaintTitleExtras();
-    PaintSearch();
-    PaintChips();
-    PaintList();
-    PaintDetail();
+    if (screen_ == Screen::Options) {
+        PaintOptions();
+    } else {
+        PaintSearch();
+        PaintChips();
+        PaintList();
+        PaintDetail();
+    }
     PaintStatus();
     if (menu_open_) {
         PaintMenu();
@@ -1158,15 +1594,16 @@ void MainWindow::PaintTitleExtras() {
         return;
     }
     const D2D1_RECT_F gear = GearRect();
-    if (hover_gear_ || menu_open_) {
-        if (ID2D1SolidColorBrush* fill = renderer_.brush(menu_open_ ? theme_.active : theme_.hover)) {
+    const bool options_page = screen_ == Screen::Options;
+    if (hover_gear_ || options_page) {
+        if (ID2D1SolidColorBrush* fill = renderer_.brush(options_page ? theme_.active : theme_.hover)) {
             target->FillRoundedRectangle(D2D1::RoundedRect(gear, 6.0f, 6.0f), fill);
         }
     }
     const D2D1_RECT_F icon_rect =
         D2D1::RectF(gear.left + 7.0f, gear.top + 7.0f, gear.right - 7.0f, gear.bottom - 7.0f);
     ui::draw_icon(renderer_, ui::Icon::Gear, icon_rect,
-                  hover_gear_ || menu_open_ ? theme_.text : theme_.text_muted, 1.15f);
+                  (hover_gear_ || options_page) ? theme_.text : theme_.text_muted, 1.15f);
 
     const D2D1_RECT_F hint =
         D2D1::RectF(gear.left - 96.0f, ui::kTitleBarHeight * 0.5f - 9.0f, gear.left - 10.0f,
@@ -1651,10 +2088,10 @@ void MainWindow::PaintMenu() {
         if (entry.heading) {
             renderer_.draw_tracked_text(entry.label,
                                         D2D1::RectF(rect.left + 16.0f, y, rect.right - 12.0f,
-                                                    y + ui::kMenuLauncherHeadingHeight),
+                                                    y + menu_heading_height_),
                                         8.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, theme_.text_muted,
                                         1.2f);
-            y += ui::kMenuLauncherHeadingHeight;
+            y += menu_heading_height_;
             continue;
         }
         if (entry.separator) {
@@ -1667,7 +2104,7 @@ void MainWindow::PaintMenu() {
         }
         const D2D1_RECT_F row =
             D2D1::RectF(rect.left + ui::kMenuPadding, y, rect.right - ui::kMenuPadding,
-                        y + ui::kMenuLauncherRowHeight);
+                        y + menu_row_height_);
         if (menu_hover_ == static_cast<int>(index) && entry.enabled) {
             if (ID2D1SolidColorBrush* fill = renderer_.brush(theme_.hover)) {
                 target->FillRoundedRectangle(D2D1::RoundedRect(row, 6.0f, 6.0f), fill);
@@ -1676,18 +2113,325 @@ void MainWindow::PaintMenu() {
         const D2D1_COLOR_F color =
             entry.enabled ? theme_.text : theme_.text_muted;
         if (entry.checked) {
+            const float icon_top = y + (menu_row_height_ - 12.0f) * 0.5f;
             ui::draw_icon(renderer_, ui::Icon::Check,
-                          D2D1::RectF(rect.left + 16.0f, y + 9.0f, rect.left + 28.0f,
-                                      y + 21.0f),
+                          D2D1::RectF(rect.left + 16.0f, icon_top, rect.left + 28.0f,
+                                      icon_top + 12.0f),
                           entry.enabled ? theme_.accent : theme_.text_muted, 1.3f);
         }
         renderer_.draw_text(entry.label,
                             D2D1::RectF(rect.left + 38.0f, row.top, row.right - 12.0f,
                                         row.bottom),
                             10.5f, DWRITE_FONT_WEIGHT_MEDIUM, color);
-        y += ui::kMenuLauncherRowHeight;
+        y += menu_row_height_;
     }
     renderer_.pop_clip();
+}
+
+void MainWindow::PaintOptions() {
+    ID2D1HwndRenderTarget* target = renderer_.target();
+    if (target == nullptr) {
+        return;
+    }
+    const D2D1_RECT_F options = OptionsRect();
+    const D2D1_RECT_F header =
+        D2D1::RectF(options.left, options.top, options.right,
+                    std::min(options.bottom, options.top + ui::kOptionsHeaderHeight));
+    if (ID2D1SolidColorBrush* fill = renderer_.brush(theme_.content)) {
+        target->FillRoundedRectangle(D2D1::RoundedRect(options, 10.0f, 10.0f), fill);
+    }
+    if (ID2D1SolidColorBrush* border = renderer_.brush(theme_.border)) {
+        target->DrawRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(options.left + 0.5f, options.top + 0.5f, options.right - 0.5f,
+                           options.bottom - 0.5f),
+                10.0f, 10.0f),
+            border, 1.0f);
+    }
+    const D2D1_RECT_F back = OptionsBackRect();
+    if (hover_options_back_ || pressed_options_back_) {
+        if (ID2D1SolidColorBrush* fill =
+                renderer_.brush(pressed_options_back_ ? theme_.active : theme_.hover)) {
+            target->FillRoundedRectangle(D2D1::RoundedRect(back, 7.0f, 7.0f), fill);
+        }
+    }
+    ui::draw_icon(renderer_, ui::Icon::ChevronLeft,
+                  D2D1::RectF(back.left + 7.0f, back.top + 7.0f, back.right - 7.0f,
+                              back.bottom - 7.0f),
+                  hover_options_back_ || pressed_options_back_ ? theme_.text
+                                                                : theme_.text_secondary,
+                  1.35f);
+    renderer_.draw_text(core::tr(L"Options"),
+                        D2D1::RectF(back.right + 10.0f, header.top, header.right - 12.0f,
+                                    header.bottom),
+                        15.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, theme_.text);
+    if (ID2D1SolidColorBrush* line = renderer_.brush(theme_.border)) {
+        target->DrawLine(D2D1::Point2F(options.left + 12.0f, header.bottom - 0.5f),
+                         D2D1::Point2F(options.right - 12.0f, header.bottom - 0.5f), line, 1.0f);
+    }
+
+    const D2D1_RECT_F list = OptionsListRect();
+    renderer_.push_clip(list);
+    for (std::size_t index = 0; index < option_rows_.size(); ++index) {
+        const D2D1_RECT_F rect = OptionsRowRect(index);
+        if (rect.bottom <= list.top || rect.top >= list.bottom) {
+            continue;
+        }
+        PaintOptionRow(option_rows_[index], index, rect);
+    }
+    renderer_.pop_clip();
+
+    const int max_scroll = OptionsMaxScroll();
+    if (max_scroll > 0) {
+        float total = 0.0f;
+        for (const OptionRow& row : option_rows_) {
+            total += OptionRowHeight(row);
+        }
+        const D2D1_RECT_F track =
+            D2D1::RectF(options.right - 9.0f, list.top + 4.0f, options.right - 5.0f,
+                        list.bottom - 4.0f);
+        const float track_height = ui::rect_height(track);
+        if (track_height <= 0.0f) {
+            return;
+        }
+        if (ID2D1SolidColorBrush* fill = renderer_.brush(theme_.hover)) {
+            target->FillRoundedRectangle(D2D1::RoundedRect(track, 2.0f, 2.0f), fill);
+        }
+        const float visible = ui::rect_height(list);
+        const float thumb_height =
+            std::clamp(ui::kScrollThumbMin, track_height * visible / std::max(total, 1.0f),
+                       track_height);
+        const float max_offset = std::max(0.0f, track_height - thumb_height);
+        const float offset = max_offset * (static_cast<float>(options_scroll_) /
+                                           static_cast<float>(max_scroll));
+        const D2D1_RECT_F thumb =
+            D2D1::RectF(track.left, track.top + offset, track.right, track.top + offset + thumb_height);
+        if (ID2D1SolidColorBrush* fill = renderer_.brush(theme_.scrollbar)) {
+            target->FillRoundedRectangle(D2D1::RoundedRect(thumb, 2.0f, 2.0f), fill);
+        }
+    }
+}
+
+void MainWindow::PaintOptionRow(const OptionRow& row, std::size_t index, D2D1_RECT_F rect) {
+    ID2D1HwndRenderTarget* target = renderer_.target();
+    if (target == nullptr) {
+        return;
+    }
+    const bool selected =
+        static_cast<int>(index) == option_selected_ && focus_ == FocusTarget::Options;
+    const bool hovered = static_cast<int>(index) == option_hover_;
+    const bool pressed = static_cast<int>(index) == option_pressed_;
+    const bool interactive = row.action != OptionAction::None || row.kind == OptionRow::Kind::Edit;
+    const auto paint_row_background = [&] {
+        if (!interactive) {
+            return;
+        }
+        D2D1_COLOR_F fill_color{};
+        bool filled = false;
+        if (selected) {
+            fill_color = theme_.selection;
+            filled = true;
+        } else if (pressed) {
+            fill_color = theme_.active;
+            filled = true;
+        } else if (hovered && row.enabled) {
+            fill_color = theme_.hover;
+            filled = true;
+        }
+        if (filled) {
+            if (ID2D1SolidColorBrush* fill = renderer_.brush(fill_color)) {
+                target->FillRoundedRectangle(D2D1::RoundedRect(rect, 6.0f, 6.0f), fill);
+            }
+        }
+    };
+    const auto paint_focus_ring = [&] {
+        if (!selected) {
+            return;
+        }
+        if (ID2D1SolidColorBrush* ring = renderer_.brush(theme_.accent)) {
+            target->DrawRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(rect.left + 1.0f, rect.top + 1.0f, rect.right - 1.0f,
+                                rect.bottom - 1.0f),
+                    6.0f, 6.0f),
+                ring, 1.5f);
+        }
+    };
+
+    if (row.kind == OptionRow::Kind::Heading) {
+        renderer_.draw_tracked_text(
+            row.label,
+            D2D1::RectF(rect.left + 12.0f, rect.top + 4.0f, rect.right - 12.0f, rect.bottom),
+            8.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, theme_.text_muted, 1.3f);
+        return;
+    }
+
+    if (row.kind == OptionRow::Kind::Text) {
+        if (row.action == OptionAction::None) {
+            DrawTrimmed(row.label,
+                        D2D1::RectF(rect.left + 12.0f, rect.top, rect.right - 12.0f, rect.bottom),
+                        10.5f, DWRITE_FONT_WEIGHT_REGULAR, theme_.text_muted);
+            return;
+        }
+        paint_row_background();
+        const D2D1_COLOR_F primary = selected ? theme_.selection_text : theme_.text;
+        const D2D1_RECT_F label_rect =
+            D2D1::RectF(rect.left + 12.0f, rect.top, rect.right - 42.0f, rect.bottom);
+        if (row.action == OptionAction::RemoveFolder) {
+            DrawPathTrimmed(row.label, label_rect, 11.5f, DWRITE_FONT_WEIGHT_MEDIUM, primary);
+        } else {
+            DrawTrimmed(row.label, label_rect, 11.5f, DWRITE_FONT_WEIGHT_MEDIUM, primary);
+        }
+        const D2D1_RECT_F remove = option_remove_rect(rect);
+        if (hovered || pressed || selected) {
+            if (ID2D1SolidColorBrush* fill =
+                    renderer_.brush(selected ? theme_.active
+                                             : (pressed ? theme_.active : theme_.hover))) {
+                target->FillRoundedRectangle(D2D1::RoundedRect(remove, 6.0f, 6.0f), fill);
+            }
+        }
+        ui::draw_icon(renderer_, ui::Icon::Close,
+                      D2D1::RectF(remove.left + 7.0f, remove.top + 7.0f, remove.right - 7.0f,
+                                  remove.bottom - 7.0f),
+                      selected ? theme_.selection_text : theme_.text_muted, 1.2f);
+        paint_focus_ring();
+        return;
+    }
+
+    if (row.kind == OptionRow::Kind::Edit) {
+        const D2D1_RECT_F field =
+            D2D1::RectF(rect.left + 2.0f, rect.top + 4.0f, rect.right - 2.0f, rect.bottom - 4.0f);
+        if (ID2D1SolidColorBrush* fill = renderer_.brush(theme_.raised)) {
+            target->FillRoundedRectangle(D2D1::RoundedRect(field, 8.0f, 8.0f), fill);
+        }
+        const bool active_field = options_editing_ || selected;
+        if (ID2D1SolidColorBrush* border =
+                renderer_.brush(active_field ? theme_.accent : theme_.border)) {
+            target->DrawRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(field.left + 0.5f, field.top + 0.5f, field.right - 0.5f,
+                                field.bottom - 0.5f),
+                    8.0f, 8.0f),
+                border, active_field ? 1.5f : 1.0f);
+        }
+        const D2D1_RECT_F add = OptionsEditAddRect();
+        const D2D1_RECT_F text_rect =
+            D2D1::RectF(field.left + 12.0f, field.top, std::max(field.left + 14.0f, add.left - 8.0f),
+                        field.bottom);
+        if (options_edit_text_.empty()) {
+            renderer_.draw_text(core::tr(L"Pattern like *.tmp or node_modules"), text_rect, 11.0f,
+                                DWRITE_FONT_WEIGHT_REGULAR, theme_.text_muted);
+        } else {
+            const float available = std::max(1.0f, ui::rect_width(text_rect));
+            const auto measure_prefix = [&](std::size_t end) {
+                return renderer_.measure_text(std::wstring_view(options_edit_text_).substr(0, end),
+                                              11.0f, DWRITE_FONT_WEIGHT_MEDIUM);
+            };
+            const std::size_t caret = std::min(options_edit_caret_, options_edit_text_.size());
+            std::size_t start = 0;
+            if (options_editing_) {
+                while (start < caret &&
+                       measure_prefix(caret) - measure_prefix(start) > available - 6.0f) {
+                    ++start;
+                }
+            } else {
+                while (start < options_edit_text_.size() &&
+                       measure_prefix(options_edit_text_.size()) - measure_prefix(start) >
+                           available - 6.0f) {
+                    ++start;
+                }
+            }
+            renderer_.push_clip(text_rect);
+            renderer_.draw_text(std::wstring_view(options_edit_text_).substr(start), text_rect,
+                                11.0f, DWRITE_FONT_WEIGHT_MEDIUM, theme_.text);
+            if (options_editing_ && caret_visible_) {
+                const float caret_x =
+                    text_rect.left + measure_prefix(caret) - measure_prefix(start);
+                if (ID2D1SolidColorBrush* caret_brush = renderer_.brush(theme_.text)) {
+                    target->FillRectangle(
+                        D2D1::RectF(caret_x, field.top + 7.0f, caret_x + 1.2f, field.bottom - 7.0f),
+                        caret_brush);
+                }
+            }
+            renderer_.pop_clip();
+        }
+        const bool add_enabled =
+            !core::search::normalize_exclusion_pattern(options_edit_text_).empty();
+        D2D1_COLOR_F add_fill = theme_.accent;
+        D2D1_COLOR_F add_text = theme_.on_accent;
+        if (!add_enabled) {
+            add_fill = theme_.hover;
+            add_text = theme_.text_muted;
+        } else if (pressed_options_add_) {
+            add_fill = theme_.accent_hover;
+        } else if (hover_edit_add_) {
+            add_fill = theme_.accent_hover;
+        }
+        if (ID2D1SolidColorBrush* fill = renderer_.brush(add_fill)) {
+            target->FillRoundedRectangle(D2D1::RoundedRect(add, 6.0f, 6.0f), fill);
+        }
+        renderer_.draw_text(core::tr(L"Add"), add, 10.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, add_text,
+                            DWRITE_TEXT_ALIGNMENT_CENTER);
+        return;
+    }
+
+    paint_row_background();
+    const D2D1_COLOR_F primary =
+        row.enabled ? (selected ? theme_.selection_text : theme_.text) : theme_.text_muted;
+    const D2D1_COLOR_F secondary =
+        row.enabled ? (selected ? theme_.selection_text_secondary : theme_.text_muted)
+                    : theme_.text_muted;
+    if (row.kind == OptionRow::Kind::Toggle) {
+        DrawTrimmed(row.label,
+                    D2D1::RectF(rect.left + 12.0f, rect.top, rect.right - 42.0f, rect.bottom),
+                    11.5f, DWRITE_FONT_WEIGHT_MEDIUM, primary);
+        const float top = rect.top + (ui::rect_height(rect) - ui::kOptionsControlSize) * 0.5f;
+        const D2D1_RECT_F box = D2D1::RectF(rect.right - 14.0f - ui::kOptionsControlSize, top,
+                                            rect.right - 14.0f, top + ui::kOptionsControlSize);
+        if (row.checked) {
+            if (ID2D1SolidColorBrush* fill = renderer_.brush(theme_.accent)) {
+                target->FillRoundedRectangle(D2D1::RoundedRect(box, 4.0f, 4.0f), fill);
+            }
+            ui::draw_icon(renderer_, ui::Icon::Check,
+                          D2D1::RectF(box.left + 3.5f, box.top + 3.5f, box.right - 3.5f,
+                                      box.bottom - 3.5f),
+                          theme_.on_accent, 1.6f);
+        } else {
+            if (ID2D1SolidColorBrush* border =
+                    renderer_.brush(hovered ? theme_.border_strong : theme_.border)) {
+                target->DrawRoundedRectangle(
+                    D2D1::RoundedRect(
+                        D2D1::RectF(box.left + 0.5f, box.top + 0.5f, box.right - 0.5f,
+                                    box.bottom - 0.5f),
+                        4.0f, 4.0f),
+                    border, 1.2f);
+            }
+        }
+        paint_focus_ring();
+        return;
+    }
+
+    const D2D1_RECT_F chevron =
+        D2D1::RectF(rect.right - 14.0f - 12.0f, rect.top + (ui::rect_height(rect) - 12.0f) * 0.5f,
+                    rect.right - 14.0f, rect.top + (ui::rect_height(rect) + 12.0f) * 0.5f);
+    const float value_width =
+        row.value.empty()
+            ? 0.0f
+            : renderer_.measure_text(row.value, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM) + 6.0f;
+    const float value_left = std::max(rect.left + 12.0f, chevron.left - 10.0f - value_width);
+    DrawTrimmed(row.label,
+                D2D1::RectF(rect.left + 12.0f, rect.top,
+                            std::max(rect.left + 20.0f, value_left - 12.0f), rect.bottom),
+                11.5f, DWRITE_FONT_WEIGHT_MEDIUM, primary);
+    if (!row.value.empty()) {
+        renderer_.draw_text(row.value,
+                            D2D1::RectF(value_left, rect.top, chevron.left - 10.0f, rect.bottom),
+                            10.5f, DWRITE_FONT_WEIGHT_MEDIUM, secondary,
+                            DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+    ui::draw_icon(renderer_, ui::Icon::ChevronRight, chevron,
+                  selected ? theme_.selection_text_secondary : theme_.text_muted, 1.3f);
+    paint_focus_ring();
 }
 
 bool MainWindow::StatusMessageActive() const {
@@ -1776,7 +2520,7 @@ void MainWindow::SubmitSearch() {
         return;
     }
     search_engine_->Submit(text_, filter_, core::search::SortMode::Relevance, kResultLimit,
-                           settings_.show_hidden);
+                           settings_.show_hidden, core::search::exclusion_rules(settings_));
 }
 
 void MainWindow::OnResults(SearchResults results) {
@@ -1786,6 +2530,17 @@ void MainWindow::OnResults(SearchResults results) {
     results_generation_ = results.generation;
     results_ = std::move(results);
     RebuildRows();
+    if (menu_screenshot_pending_ && screen_ == Screen::Search) {
+        for (std::size_t index = 0; index < rows_.size(); ++index) {
+            if (!rows_[index].header) {
+                menu_screenshot_pending_ = false;
+                SelectRow(static_cast<int>(index));
+                const D2D1_RECT_F rect = RowRect(index);
+                OpenResultMenu(D2D1::Point2F(rect.left + 64.0f, rect.bottom - 4.0f));
+                break;
+            }
+        }
+    }
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -1797,6 +2552,8 @@ void MainWindow::RebuildRows() {
     const auto add_recent = [&](std::size_t limit, bool folders_only, bool files_only) {
         std::size_t added = 0;
         std::unordered_set<std::wstring> seen;
+        const core::search::ExclusionRules exclusions =
+            core::search::exclusion_rules(settings_);
         for (const std::wstring& path : settings_.recent) {
             if (added >= limit) {
                 break;
@@ -1807,6 +2564,12 @@ void MainWindow::RebuildRows() {
             }
             const bool folder = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             if ((folders_only && !folder) || (files_only && folder)) {
+                continue;
+            }
+            if (core::search::item_is_excluded(
+                    file_name_of(path), path,
+                    (attributes & FILE_ATTRIBUTE_HIDDEN) != 0,
+                    (attributes & FILE_ATTRIBUTE_SYSTEM) != 0, exclusions)) {
                 continue;
             }
             if (!seen.insert(core::search::fold_case(path)).second) {
@@ -2097,6 +2860,25 @@ void MainWindow::HandleChar(wchar_t character) {
     if (menu_open_ || character < 32 || character == 127) {
         return;
     }
+    if (screen_ == Screen::Options) {
+        if (!options_editing_) {
+            if (option_selected_ < 0 ||
+                static_cast<std::size_t>(option_selected_) >= option_rows_.size() ||
+                option_rows_[static_cast<std::size_t>(option_selected_)].kind !=
+                    OptionRow::Kind::Edit) {
+                return;
+            }
+            BeginPatternEdit();
+        }
+        if (options_edit_text_.size() < 260) {
+            options_edit_text_.insert(options_edit_caret_, 1, character);
+            ++options_edit_caret_;
+        }
+        caret_visible_ = true;
+        focus_ = FocusTarget::Options;
+        InvalidateRect(window_, nullptr, FALSE);
+        return;
+    }
     const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
     if (control && !alt) {
@@ -2144,6 +2926,10 @@ bool MainWindow::HandleKeyDown(WPARAM key) {
             return true;
         }
         return true;
+    }
+
+    if (screen_ == Screen::Options) {
+        return HandleOptionsKey(key, shift, control);
     }
 
     if (key == VK_ESCAPE) {
@@ -2215,9 +3001,16 @@ bool MainWindow::HandleKeyDown(WPARAM key) {
             return true;
         }
         if (key == VK_OEM_COMMA) {
-            OpenMenu();
+            OpenOptions();
             return true;
         }
+    }
+
+    if ((key == VK_APPS || (key == VK_F10 && shift)) && SelectedItem() != nullptr) {
+        focus_ = FocusTarget::Results;
+        const D2D1_RECT_F rect = RowRect(static_cast<std::size_t>(selected_row_));
+        OpenResultMenu(D2D1::Point2F(rect.left + 40.0f, rect.bottom - 4.0f));
+        return true;
     }
 
     if (key == VK_TAB) {
@@ -2347,6 +3140,663 @@ bool MainWindow::HandleEditingKey(WPARAM key, bool shift, bool control) {
         return true;
     }
     return false;
+}
+
+void MainWindow::OpenOptions() {
+    if (screen_ == Screen::Options) {
+        return;
+    }
+    CloseMenu();
+    screen_ = Screen::Options;
+    focus_ = FocusTarget::Options;
+    options_editing_ = false;
+    options_edit_text_.clear();
+    options_edit_caret_ = 0;
+    options_scroll_ = 0;
+    option_selected_ = -1;
+    option_hover_ = -1;
+    option_pressed_ = -1;
+    hover_options_back_ = false;
+    pressed_options_back_ = false;
+    hover_edit_add_ = false;
+    pressed_options_add_ = false;
+    hover_row_ = -1;
+    hover_chip_ = -1;
+    hover_clear_ = false;
+    hover_action_ = -1;
+    RebuildOptions();
+    InvalidateRect(window_, nullptr, FALSE);
+    if (uia_ready_) {
+        uia_.NotifyStructureChanged();
+    }
+}
+
+void MainWindow::CloseOptions() {
+    if (screen_ != Screen::Options) {
+        return;
+    }
+    options_editing_ = false;
+    options_edit_text_.clear();
+    options_edit_caret_ = 0;
+    option_hover_ = -1;
+    hover_options_back_ = false;
+    pressed_options_back_ = false;
+    hover_edit_add_ = false;
+    pressed_options_add_ = false;
+    screen_ = Screen::Search;
+    focus_ = FocusTarget::Search;
+    caret_visible_ = true;
+    InvalidateRect(window_, nullptr, FALSE);
+    if (uia_ready_) {
+        uia_.NotifyStructureChanged();
+    }
+}
+
+void MainWindow::RebuildOptions() {
+    std::wstring keep_key;
+    if (option_selected_ >= 0 &&
+        static_cast<std::size_t>(option_selected_) < option_rows_.size()) {
+        keep_key = option_rows_[static_cast<std::size_t>(option_selected_)].key;
+    }
+    option_rows_.clear();
+    const auto add_heading = [&](std::wstring label) {
+        OptionRow row;
+        row.kind = OptionRow::Kind::Heading;
+        row.label = std::move(label);
+        row.key = L"options.heading." + std::to_wstring(option_rows_.size());
+        option_rows_.push_back(std::move(row));
+    };
+    const auto add_text = [&](std::wstring label) {
+        OptionRow row;
+        row.kind = OptionRow::Kind::Text;
+        row.label = std::move(label);
+        row.key = L"options.text." + std::to_wstring(item_identity(row.label));
+        option_rows_.push_back(std::move(row));
+    };
+    const auto add_action = [&](OptionAction action, std::wstring label, std::wstring value = {}) {
+        OptionRow row;
+        row.kind = OptionRow::Kind::Action;
+        row.action = action;
+        row.label = std::move(label);
+        row.value = std::move(value);
+        row.key = L"options.action." + std::to_wstring(static_cast<int>(action));
+        option_rows_.push_back(std::move(row));
+    };
+    const auto add_toggle = [&](OptionAction action, std::wstring label, bool checked) {
+        OptionRow row;
+        row.kind = OptionRow::Kind::Toggle;
+        row.action = action;
+        row.label = std::move(label);
+        row.checked = checked;
+        row.key = L"options.toggle." + std::to_wstring(static_cast<int>(action));
+        option_rows_.push_back(std::move(row));
+    };
+    const auto add_remove = [&](OptionAction action, const std::wstring& value, int index) {
+        OptionRow row;
+        row.kind = OptionRow::Kind::Text;
+        row.action = action;
+        row.label = value;
+        row.value = value;
+        row.index = index;
+        const std::wstring folded =
+            action == OptionAction::RemoveFolder
+                ? core::search::normalize_exclusion_folder(value)
+                : core::search::normalize_exclusion_pattern(value);
+        row.key = L"options.remove." + std::to_wstring(static_cast<int>(action)) + L"." +
+                  std::to_wstring(item_identity(folded));
+        option_rows_.push_back(std::move(row));
+    };
+
+    add_heading(core::tr(L"Index"));
+    add_action(OptionAction::CycleIndex, core::tr(L"Index source"),
+               index_mode_label(settings_.index_mode));
+    add_text(StatusText());
+    add_action(OptionAction::Reindex, core::tr(L"Reindex"));
+    if (!platform::is_elevated()) {
+        add_action(OptionAction::RestartElevated, core::tr(L"Restart elevated"));
+    }
+
+    add_heading(core::tr(L"Exclusions"));
+    add_text(core::tr(L"Excluded items are skipped when indexing and left out of results."));
+    add_toggle(OptionAction::ToggleExcludeHidden, core::tr(L"Exclude hidden items"),
+               settings_.exclude_hidden);
+    add_toggle(OptionAction::ToggleExcludeSystem, core::tr(L"Exclude system items"),
+               settings_.exclude_system);
+    add_heading(core::tr(L"Excluded folders"));
+    if (settings_.excluded_folders.empty()) {
+        add_text(core::tr(L"No excluded folders"));
+    } else {
+        for (std::size_t index = 0; index < settings_.excluded_folders.size(); ++index) {
+            add_remove(OptionAction::RemoveFolder, settings_.excluded_folders[index],
+                       static_cast<int>(index));
+        }
+    }
+    add_action(OptionAction::AddFolder, core::tr(L"Add folder…"));
+    add_heading(core::tr(L"Excluded patterns"));
+    if (settings_.excluded_patterns.empty()) {
+        add_text(core::tr(L"No excluded patterns"));
+    } else {
+        for (std::size_t index = 0; index < settings_.excluded_patterns.size(); ++index) {
+            add_remove(OptionAction::RemovePattern, settings_.excluded_patterns[index],
+                       static_cast<int>(index));
+        }
+    }
+    {
+        OptionRow row;
+        row.kind = OptionRow::Kind::Edit;
+        row.action = OptionAction::AddPattern;
+        row.label = core::tr(L"Add pattern");
+        row.key = L"options.edit.pattern";
+        row.help = core::tr(L"Pattern like *.tmp or node_modules");
+        option_rows_.push_back(std::move(row));
+    }
+
+    add_heading(core::tr(L"Results"));
+    add_toggle(OptionAction::ToggleShowHidden, core::tr(L"Show hidden items"),
+               settings_.show_hidden);
+    add_heading(core::tr(L"Appearance"));
+    add_action(OptionAction::CycleTheme, core::tr(L"Theme"),
+               theme_mode_label(settings_.theme));
+    add_action(OptionAction::CycleLanguage, core::tr(L"Language"),
+               language_mode_label(settings_.language));
+    add_heading(core::tr(L"Window"));
+    add_toggle(OptionAction::ToggleOnTop, core::tr(L"Always on top"), settings_.always_on_top);
+    add_toggle(OptionAction::ToggleHideOnFocus, core::tr(L"Hide when focus is lost"),
+               settings_.hide_on_focus_loss);
+    add_toggle(OptionAction::ToggleSignin, core::tr(L"Open at sign-in"), settings_.open_at_signin);
+
+    const auto selectable = [](const OptionRow& row) {
+        return row.enabled &&
+               (row.action != OptionAction::None || row.kind == OptionRow::Kind::Edit);
+    };
+    option_selected_ = -1;
+    if (!keep_key.empty()) {
+        for (std::size_t index = 0; index < option_rows_.size(); ++index) {
+            if (option_rows_[index].key == keep_key && selectable(option_rows_[index])) {
+                option_selected_ = static_cast<int>(index);
+                break;
+            }
+        }
+    }
+    if (option_selected_ < 0) {
+        for (std::size_t index = 0; index < option_rows_.size(); ++index) {
+            if (selectable(option_rows_[index])) {
+                option_selected_ = static_cast<int>(index);
+                break;
+            }
+        }
+    }
+    if (option_hover_ >= static_cast<int>(option_rows_.size())) {
+        option_hover_ = -1;
+    }
+    if (option_pressed_ >= static_cast<int>(option_rows_.size())) {
+        option_pressed_ = -1;
+    }
+    options_scroll_ = std::clamp(options_scroll_, 0, OptionsMaxScroll());
+}
+
+void MainWindow::MoveOptionsSelection(int delta) {
+    if (option_rows_.empty() || delta == 0) {
+        return;
+    }
+    const auto selectable = [](const OptionRow& row) {
+        return row.enabled &&
+               (row.action != OptionAction::None || row.kind == OptionRow::Kind::Edit);
+    };
+    const int count = static_cast<int>(option_rows_.size());
+    int index = option_selected_;
+    if (index < 0 || index >= count) {
+        index = delta >= 0 ? -1 : count;
+    }
+    const int step = delta >= 0 ? 1 : -1;
+    for (int remaining = std::abs(delta); remaining > 0; --remaining) {
+        int next = index;
+        bool found = false;
+        while (true) {
+            next += step;
+            if (next < 0 || next >= count) {
+                break;
+            }
+            if (selectable(option_rows_[static_cast<std::size_t>(next)])) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            break;
+        }
+        index = next;
+    }
+    if (index >= 0 && index < count && selectable(option_rows_[static_cast<std::size_t>(index)])) {
+        option_selected_ = index;
+        focus_ = FocusTarget::Options;
+        EnsureOptionsVisible();
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnsureOptionsVisible() {
+    if (option_selected_ < 0 ||
+        static_cast<std::size_t>(option_selected_) >= option_rows_.size()) {
+        return;
+    }
+    float offset = 0.0f;
+    for (int index = 0; index < option_selected_; ++index) {
+        offset += OptionRowHeight(option_rows_[static_cast<std::size_t>(index)]);
+    }
+    const float height = OptionRowHeight(option_rows_[static_cast<std::size_t>(option_selected_)]);
+    const float list_height = ui::rect_height(OptionsListRect());
+    const float top = offset - static_cast<float>(options_scroll_);
+    if (top < 0.0f) {
+        options_scroll_ = static_cast<int>(offset);
+    } else if (top + height > list_height) {
+        options_scroll_ =
+            static_cast<int>(std::ceil(offset + height - list_height));
+    }
+    options_scroll_ = std::clamp(options_scroll_, 0, OptionsMaxScroll());
+}
+
+bool MainWindow::AddExcludedFolder(std::wstring path) {
+    std::wstring cleaned = clean_folder_path(path);
+    const std::wstring normalized = core::search::normalize_exclusion_folder(cleaned);
+    if (normalized.empty()) {
+        ShowStatus(core::tr(L"The folder path is not valid."));
+        return false;
+    }
+    for (const std::wstring& existing : settings_.excluded_folders) {
+        if (core::search::normalize_exclusion_folder(existing) == normalized) {
+            ShowStatus(core::tr(L"That folder is already excluded."));
+            return false;
+        }
+    }
+    if (settings_.excluded_folders.size() >= 32) {
+        ShowStatus(core::tr(L"The exclusion limit was reached."));
+        return false;
+    }
+    settings_.excluded_folders.push_back(std::move(cleaned));
+    core::save_settings(settings_path_, settings_);
+    RebuildOptions();
+    return true;
+}
+
+bool MainWindow::AddExcludedPattern(std::wstring pattern) {
+    const std::wstring normalized = core::search::normalize_exclusion_pattern(pattern);
+    if (normalized.empty()) {
+        ShowStatus(core::tr(L"Use a name pattern such as *.tmp or node_modules."));
+        return false;
+    }
+    for (const std::wstring& existing : settings_.excluded_patterns) {
+        if (core::search::normalize_exclusion_pattern(existing) == normalized) {
+            ShowStatus(core::tr(L"That pattern is already excluded."));
+            return false;
+        }
+    }
+    if (settings_.excluded_patterns.size() >= 32) {
+        ShowStatus(core::tr(L"The exclusion limit was reached."));
+        return false;
+    }
+    settings_.excluded_patterns.push_back(normalized);
+    core::save_settings(settings_path_, settings_);
+    RebuildOptions();
+    return true;
+}
+
+void MainWindow::ApplyExclusionChange() {
+    core::save_settings(settings_path_, settings_);
+    indexer_.Reindex(settings_);
+    ShowStatus(core::tr(L"Exclusion updated. Refreshing the index…"));
+    if (!text_.empty()) {
+        SubmitSearch();
+    } else {
+        RebuildRows();
+    }
+    RebuildOptions();
+    InvalidateRect(window_, nullptr, FALSE);
+    if (uia_ready_) {
+        uia_.NotifyStructureChanged();
+    }
+}
+
+void MainWindow::BeginPatternEdit() {
+    for (std::size_t index = 0; index < option_rows_.size(); ++index) {
+        if (option_rows_[index].kind != OptionRow::Kind::Edit) {
+            continue;
+        }
+        if (!options_editing_) {
+            options_editing_ = true;
+            options_edit_caret_ = options_edit_text_.size();
+        }
+        option_selected_ = static_cast<int>(index);
+        focus_ = FocusTarget::Options;
+        caret_visible_ = true;
+        EnsureOptionsVisible();
+        InvalidateRect(window_, nullptr, FALSE);
+        return;
+    }
+}
+
+void MainWindow::CommitPatternEdit() {
+    if (!options_editing_ && options_edit_text_.empty()) {
+        return;
+    }
+    if (core::search::normalize_exclusion_pattern(options_edit_text_).empty()) {
+        CancelPatternEdit();
+        return;
+    }
+    if (!AddExcludedPattern(options_edit_text_)) {
+        return;
+    }
+    options_editing_ = false;
+    options_edit_text_.clear();
+    options_edit_caret_ = 0;
+    ApplyExclusionChange();
+}
+
+void MainWindow::CancelPatternEdit() {
+    if (!options_editing_) {
+        return;
+    }
+    options_editing_ = false;
+    options_edit_text_.clear();
+    options_edit_caret_ = 0;
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+bool MainWindow::HandleOptionsEditKey(WPARAM key, bool shift, bool control) {
+    (void)shift;
+    if (!options_editing_) {
+        return false;
+    }
+    switch (key) {
+    case VK_ESCAPE:
+        CancelPatternEdit();
+        return true;
+    case VK_RETURN:
+        CommitPatternEdit();
+        return true;
+    case VK_BACK:
+        if (options_edit_caret_ > 0) {
+            options_edit_text_.erase(options_edit_caret_ - 1, 1);
+            --options_edit_caret_;
+        }
+        caret_visible_ = true;
+        InvalidateRect(window_, nullptr, FALSE);
+        return true;
+    case VK_DELETE:
+        if (options_edit_caret_ < options_edit_text_.size()) {
+            options_edit_text_.erase(options_edit_caret_, 1);
+        }
+        caret_visible_ = true;
+        InvalidateRect(window_, nullptr, FALSE);
+        return true;
+    case VK_LEFT:
+        if (options_edit_caret_ > 0) {
+            --options_edit_caret_;
+        }
+        caret_visible_ = true;
+        InvalidateRect(window_, nullptr, FALSE);
+        return true;
+    case VK_RIGHT:
+        if (options_edit_caret_ < options_edit_text_.size()) {
+            ++options_edit_caret_;
+        }
+        caret_visible_ = true;
+        InvalidateRect(window_, nullptr, FALSE);
+        return true;
+    case VK_HOME:
+        options_edit_caret_ = 0;
+        caret_visible_ = true;
+        InvalidateRect(window_, nullptr, FALSE);
+        return true;
+    case VK_END:
+        options_edit_caret_ = options_edit_text_.size();
+        caret_visible_ = true;
+        InvalidateRect(window_, nullptr, FALSE);
+        return true;
+    case 'V':
+        if (control) {
+            std::wstring pasted;
+            if (OpenClipboard(window_) != FALSE) {
+                if (HANDLE handle = GetClipboardData(CF_UNICODETEXT)) {
+                    if (const auto* data = static_cast<const wchar_t*>(GlobalLock(handle))) {
+                        for (const wchar_t* cursor = data; *cursor != L'\0'; ++cursor) {
+                            if (*cursor >= 32 && *cursor != 127) {
+                                pasted.push_back(*cursor);
+                            }
+                        }
+                        GlobalUnlock(handle);
+                    }
+                }
+                CloseClipboard();
+            }
+            if (!pasted.empty() && options_edit_text_.size() < 260) {
+                if (options_edit_text_.size() + pasted.size() > 260) {
+                    pasted.resize(260 - options_edit_text_.size());
+                }
+                options_edit_text_.insert(options_edit_caret_, pasted);
+                options_edit_caret_ += pasted.size();
+                caret_visible_ = true;
+                InvalidateRect(window_, nullptr, FALSE);
+            }
+            return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+bool MainWindow::HandleOptionsKey(WPARAM key, bool shift, bool control) {
+    if (options_editing_) {
+        HandleOptionsEditKey(key, shift, control);
+        return true;
+    }
+    const int count = static_cast<int>(option_rows_.size());
+    const int visible =
+        std::max(1, static_cast<int>(ui::rect_height(OptionsListRect()) / ui::kOptionsRowHeight));
+    switch (key) {
+    case VK_ESCAPE:
+        CloseOptions();
+        return true;
+    case VK_UP:
+        MoveOptionsSelection(-1);
+        return true;
+    case VK_DOWN:
+        MoveOptionsSelection(1);
+        return true;
+    case VK_TAB:
+        MoveOptionsSelection(shift ? -1 : 1);
+        return true;
+    case VK_PRIOR:
+        MoveOptionsSelection(-visible);
+        return true;
+    case VK_NEXT:
+        MoveOptionsSelection(visible);
+        return true;
+    case VK_HOME:
+        MoveOptionsSelection(-count);
+        return true;
+    case VK_END:
+        MoveOptionsSelection(count);
+        return true;
+    case VK_RETURN:
+    case VK_SPACE:
+        if (option_selected_ >= 0 && option_selected_ < count) {
+            const OptionRow row = option_rows_[static_cast<std::size_t>(option_selected_)];
+            if (row.kind == OptionRow::Kind::Edit) {
+                BeginPatternEdit();
+            } else if (row.enabled && row.action != OptionAction::None) {
+                InvokeOptionAction(row);
+            }
+        }
+        return true;
+    case VK_DELETE:
+        if (option_selected_ >= 0 && option_selected_ < count) {
+            const OptionRow row = option_rows_[static_cast<std::size_t>(option_selected_)];
+            if (row.enabled && (row.action == OptionAction::RemoveFolder ||
+                                row.action == OptionAction::RemovePattern)) {
+                InvokeOptionAction(row);
+            }
+        }
+        return true;
+    case VK_F5:
+        indexer_.Reindex(settings_);
+        ShowStatus(core::tr(L"Refreshing the index…"));
+        RebuildOptions();
+        InvalidateRect(window_, nullptr, FALSE);
+        return true;
+    default:
+        break;
+    }
+    if (control && key == 'R') {
+        indexer_.Reindex(settings_);
+        ShowStatus(core::tr(L"Refreshing the index…"));
+        RebuildOptions();
+        InvalidateRect(window_, nullptr, FALSE);
+        return true;
+    }
+    return true;
+}
+
+void MainWindow::InvokeOptionAction(const OptionRow& row) {
+    const OptionAction action = row.action;
+    const int index = row.index;
+    switch (action) {
+    case OptionAction::Back:
+        CloseOptions();
+        return;
+    case OptionAction::CycleIndex:
+        settings_.index_mode = settings_.index_mode == core::IndexMode::Auto
+                                   ? core::IndexMode::Mft
+                                   : (settings_.index_mode == core::IndexMode::Mft
+                                          ? core::IndexMode::Folders
+                                          : core::IndexMode::Auto);
+        indexer_.Reindex(settings_);
+        ShowStatus(core::tr(L"Refreshing the index…"));
+        if (!text_.empty()) {
+            SubmitSearch();
+        }
+        break;
+    case OptionAction::Reindex:
+        indexer_.Reindex(settings_);
+        ShowStatus(core::tr(L"Refreshing the index…"));
+        if (!text_.empty()) {
+            SubmitSearch();
+        }
+        break;
+    case OptionAction::RestartElevated:
+        if (platform::relaunch_elevated(L"--takeover")) {
+            quitting_ = true;
+            DestroyWindow(window_);
+            window_ = nullptr;
+            return;
+        }
+        ShowStatus(core::tr(L"The app could not restart as administrator."));
+        return;
+    case OptionAction::ToggleExcludeHidden:
+        settings_.exclude_hidden = !settings_.exclude_hidden;
+        ApplyExclusionChange();
+        return;
+    case OptionAction::ToggleExcludeSystem:
+        settings_.exclude_system = !settings_.exclude_system;
+        ApplyExclusionChange();
+        return;
+    case OptionAction::ToggleShowHidden:
+        settings_.show_hidden = !settings_.show_hidden;
+        if (!text_.empty()) {
+            SubmitSearch();
+        } else {
+            RebuildRows();
+        }
+        break;
+    case OptionAction::AddFolder: {
+        ComPtr<IFileOpenDialog> dialog;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                        IID_PPV_ARGS(dialog.GetAddressOf()))) &&
+            dialog) {
+            DWORD dialog_options = 0;
+            if (SUCCEEDED(dialog->GetOptions(&dialog_options))) {
+                dialog->SetOptions(dialog_options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
+                                   FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+            }
+            dialog->SetTitle(core::tr(L"Choose a folder to exclude").c_str());
+            if (SUCCEEDED(dialog->Show(window_))) {
+                ComPtr<IShellItem> item;
+                if (SUCCEEDED(dialog->GetResult(item.GetAddressOf())) && item) {
+                    PWSTR path = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) &&
+                        path != nullptr) {
+                        std::wstring selected(path);
+                        CoTaskMemFree(path);
+                        if (AddExcludedFolder(std::move(selected))) {
+                            ApplyExclusionChange();
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    case OptionAction::RemoveFolder:
+        if (index >= 0 &&
+            static_cast<std::size_t>(index) < settings_.excluded_folders.size()) {
+            settings_.excluded_folders.erase(settings_.excluded_folders.begin() + index);
+            ApplyExclusionChange();
+        }
+        return;
+    case OptionAction::RemovePattern:
+        if (index >= 0 &&
+            static_cast<std::size_t>(index) < settings_.excluded_patterns.size()) {
+            settings_.excluded_patterns.erase(settings_.excluded_patterns.begin() + index);
+            ApplyExclusionChange();
+        }
+        return;
+    case OptionAction::AddPattern:
+    case OptionAction::CommitPattern:
+        BeginPatternEdit();
+        return;
+    case OptionAction::CycleTheme:
+        settings_.theme = settings_.theme == core::ThemeMode::System
+                              ? core::ThemeMode::Dark
+                              : (settings_.theme == core::ThemeMode::Dark
+                                     ? core::ThemeMode::Light
+                                     : core::ThemeMode::System);
+        ApplyTheme();
+        break;
+    case OptionAction::CycleLanguage:
+        settings_.language = settings_.language == core::Language::System
+                                 ? core::Language::English
+                                 : (settings_.language == core::Language::English
+                                        ? core::Language::Spanish
+                                        : core::Language::System);
+        ApplyLanguage();
+        break;
+    case OptionAction::ToggleOnTop:
+        settings_.always_on_top = !settings_.always_on_top;
+        SetWindowPos(window_, settings_.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        break;
+    case OptionAction::ToggleHideOnFocus:
+        settings_.hide_on_focus_loss = !settings_.hide_on_focus_loss;
+        break;
+    case OptionAction::ToggleSignin: {
+        const bool wanted = !settings_.open_at_signin;
+        if (platform::set_open_at_signin(wanted)) {
+            settings_.open_at_signin = wanted;
+        } else {
+            ShowStatus(core::tr(L"Windows could not update the sign-in setting."));
+        }
+        break;
+    }
+    case OptionAction::None:
+    default:
+        return;
+    }
+    core::save_settings(settings_path_, settings_);
+    if (screen_ == Screen::Options) {
+        RebuildOptions();
+        InvalidateRect(window_, nullptr, FALSE);
+    }
 }
 
 void MainWindow::InsertText(std::wstring_view text) {
@@ -2499,6 +3949,9 @@ void MainWindow::RefreshStatus() {
     if (revision != last_index_revision_ || apps != last_app_count_) {
         last_index_revision_ = revision;
         last_app_count_ = apps;
+        if (screen_ == Screen::Options) {
+            RebuildOptions();
+        }
         if (text_.empty()) {
             RebuildRows();
         } else {
@@ -2511,6 +3964,9 @@ void MainWindow::RefreshStatus() {
         return;
     }
     if (progress_changed(previous, index_status_)) {
+        if (screen_ == Screen::Options) {
+            RebuildOptions();
+        }
         InvalidateRect(window_, nullptr, FALSE);
     }
 }
@@ -2531,10 +3987,11 @@ void MainWindow::ApplyLanguage() {
     core::set_language(EffectiveLanguage());
     if (initialized_) {
         RebuildRows();
-        if (menu_open_) {
-            BuildMenu();
-        }
+        RebuildOptions();
         InvalidateRect(window_, nullptr, FALSE);
+        if (uia_ready_) {
+            uia_.NotifyStructureChanged();
+        }
     }
 }
 
@@ -2785,14 +4242,36 @@ void MainWindow::RemoveHotkey() {
     hotkey_registered_ = false;
 }
 
-void MainWindow::BuildMenu() {
+void MainWindow::CloseMenu() {
+    if (!menu_open_) {
+        return;
+    }
+    menu_open_ = false;
+    menu_hover_ = -1;
+    if (uia_ready_) {
+        uia_.NotifyStructureChanged();
+    }
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void MainWindow::BuildResultMenu() {
     menu_entries_.clear();
-    const auto add = [&](MenuCommand command, std::wstring label, bool checked,
-                         bool enabled = true) {
+    menu_target_path_.clear();
+    menu_target_name_.clear();
+    menu_target_folder_ = false;
+    menu_target_app_ = false;
+    const SearchResultItem* item = SelectedItem();
+    if (item == nullptr) {
+        return;
+    }
+    menu_target_path_ = item->path;
+    menu_target_name_ = item->name;
+    menu_target_folder_ = item->folder;
+    menu_target_app_ = item->app_entry;
+    const auto add = [&](MenuCommand command, std::wstring label, bool enabled = true) {
         MenuEntry entry;
         entry.command = command;
         entry.label = std::move(label);
-        entry.checked = checked;
         entry.enabled = enabled;
         menu_entries_.push_back(std::move(entry));
     };
@@ -2801,45 +4280,44 @@ void MainWindow::BuildMenu() {
         entry.separator = true;
         menu_entries_.push_back(entry);
     };
-    MenuEntry heading;
-    heading.heading = true;
-    heading.label = core::tr(L"Settings");
-    menu_entries_.push_back(std::move(heading));
-    add(MenuCommand::ThemeSystem, core::tr(L"Follow system"),
-        settings_.theme == core::ThemeMode::System);
-    add(MenuCommand::ThemeDark, core::tr(L"Dark theme"),
-        settings_.theme == core::ThemeMode::Dark);
-    add(MenuCommand::ThemeLight, core::tr(L"Light theme"),
-        settings_.theme == core::ThemeMode::Light);
+    add(MenuCommand::OpenSelected,
+        item->app_entry ? core::tr(L"Run app")
+                        : (item->folder ? core::tr(L"Open folder") : core::tr(L"Open file")));
+    add(MenuCommand::RevealSelected, core::tr(L"Reveal in Explorer"));
     separator();
-    add(MenuCommand::IndexAuto, core::tr(L"Automatic"),
-        settings_.index_mode == core::IndexMode::Auto);
-    add(MenuCommand::IndexMft, core::tr(L"MFT index"),
-        settings_.index_mode == core::IndexMode::Mft);
-    add(MenuCommand::IndexFolders, core::tr(L"Folder index"),
-        settings_.index_mode == core::IndexMode::Folders);
+    add(MenuCommand::CopySelectedPath, core::tr(L"Copy path"));
+    add(MenuCommand::CopySelectedName, core::tr(L"Copy name"));
     separator();
-    add(MenuCommand::ToggleHidden, core::tr(L"Show hidden items"), settings_.show_hidden);
-    add(MenuCommand::ToggleOnTop, core::tr(L"Always on top"), settings_.always_on_top);
-    add(MenuCommand::ToggleHideOnFocus, core::tr(L"Hide when focus is lost"),
-        settings_.hide_on_focus_loss);
-    add(MenuCommand::ToggleSignin, core::tr(L"Open at sign-in"), settings_.open_at_signin);
+    add(MenuCommand::ExcludeSelectedFolder,
+        item->folder ? core::tr(L"Exclude this folder") : core::tr(L"Exclude parent folder"),
+        !item->app_entry);
+    const std::wstring extension = extension_of(item->name);
+    add(MenuCommand::ExcludeSelectedExtension,
+        extension.empty() ? core::tr(L"Exclude this extension")
+                          : core::tr(L"Exclude {} files", { L"*." + extension }),
+        !item->folder && !item->app_entry && !extension.empty());
     separator();
-    add(MenuCommand::LanguageEnglish, L"English",
-        EffectiveLanguage() == core::Language::English);
-    add(MenuCommand::LanguageSpanish, L"Espa\u00f1ol",
-        EffectiveLanguage() == core::Language::Spanish);
-    separator();
-    add(MenuCommand::Reindex, core::tr(L"Reindex"), false);
-    add(MenuCommand::RestartElevated,
-        platform::is_elevated() ? core::tr(L"Running as administrator")
-                                : core::tr(L"Restart elevated"),
-        false, !platform::is_elevated());
-    add(MenuCommand::Exit, core::tr(L"Exit"), false);
+    add(MenuCommand::PropertiesSelected, core::tr(L"Properties"));
 }
 
-void MainWindow::OpenMenu() {
-    BuildMenu();
+void MainWindow::OpenResultMenu(D2D1_POINT_2F anchor) {
+    BuildResultMenu();
+    if (menu_entries_.empty()) {
+        return;
+    }
+    menu_context_ = true;
+    menu_anchor_ = anchor;
+    menu_row_height_ = ui::kMenuRowHeight;
+    menu_heading_height_ = ui::kMenuHeadingHeight;
+    float max_width = 0.0f;
+    for (const MenuEntry& entry : menu_entries_) {
+        if (entry.separator || entry.heading) {
+            continue;
+        }
+        max_width = std::max(max_width,
+                             renderer_.measure_text(entry.label, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM));
+    }
+    menu_width_ = std::clamp(max_width + 38.0f + 16.0f, ui::kMenuMinWidth, ui::kMenuMaxWidth);
     menu_open_ = true;
     menu_hover_ = -1;
     for (std::size_t index = 0; index < menu_entries_.size(); ++index) {
@@ -2849,15 +4327,9 @@ void MainWindow::OpenMenu() {
             break;
         }
     }
-    InvalidateRect(window_, nullptr, FALSE);
-}
-
-void MainWindow::CloseMenu() {
-    if (!menu_open_) {
-        return;
+    if (uia_ready_) {
+        uia_.NotifyStructureChanged();
     }
-    menu_open_ = false;
-    menu_hover_ = -1;
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -2869,9 +4341,9 @@ bool MainWindow::MenuHitTest(float x, float y, std::size_t& index) const {
     float top = rect.top + ui::kMenuPadding;
     for (std::size_t entry_index = 0; entry_index < menu_entries_.size(); ++entry_index) {
         const MenuEntry& entry = menu_entries_[entry_index];
-        float height = ui::kMenuLauncherRowHeight;
+        float height = menu_row_height_;
         if (entry.heading) {
-            height = ui::kMenuLauncherHeadingHeight;
+            height = menu_heading_height_;
         } else if (entry.separator) {
             height = ui::kMenuSeparator;
         }
@@ -2889,96 +4361,52 @@ bool MainWindow::MenuHitTest(float x, float y, std::size_t& index) const {
 
 void MainWindow::RunMenuCommand(MenuCommand command) {
     switch (command) {
-    case MenuCommand::ThemeSystem:
-        settings_.theme = core::ThemeMode::System;
-        ApplyTheme();
+    case MenuCommand::OpenSelected:
+        ActivateSelected(false, false, false);
         break;
-    case MenuCommand::ThemeDark:
-        settings_.theme = core::ThemeMode::Dark;
-        ApplyTheme();
+    case MenuCommand::RevealSelected:
+        ActivateSelected(true, false, false);
         break;
-    case MenuCommand::ThemeLight:
-        settings_.theme = core::ThemeMode::Light;
-        ApplyTheme();
-        break;
-    case MenuCommand::IndexAuto:
-        settings_.index_mode = core::IndexMode::Auto;
-        indexer_.Reindex(settings_);
-        ShowStatus(core::tr(L"Refreshing the index…"));
-        if (!text_.empty()) {
-            SubmitSearch();
-        }
-        break;
-    case MenuCommand::IndexMft:
-        settings_.index_mode = core::IndexMode::Mft;
-        indexer_.Reindex(settings_);
-        ShowStatus(core::tr(L"Refreshing the index…"));
-        if (!text_.empty()) {
-            SubmitSearch();
-        }
-        break;
-    case MenuCommand::IndexFolders:
-        settings_.index_mode = core::IndexMode::Folders;
-        indexer_.Reindex(settings_);
-        ShowStatus(core::tr(L"Refreshing the index…"));
-        if (!text_.empty()) {
-            SubmitSearch();
-        }
-        break;
-    case MenuCommand::ToggleHidden:
-        settings_.show_hidden = !settings_.show_hidden;
-        if (!text_.empty()) {
-            SubmitSearch();
-        } else {
-            RebuildRows();
-        }
-        break;
-    case MenuCommand::ToggleOnTop:
-        settings_.always_on_top = !settings_.always_on_top;
-        SetWindowPos(window_, settings_.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        break;
-    case MenuCommand::ToggleHideOnFocus:
-        settings_.hide_on_focus_loss = !settings_.hide_on_focus_loss;
-        break;
-    case MenuCommand::ToggleSignin: {
-        const bool wanted = !settings_.open_at_signin;
-        if (platform::set_open_at_signin(wanted)) {
-            settings_.open_at_signin = wanted;
-        } else {
-            ShowStatus(core::tr(L"Windows could not update the sign-in setting."));
+    case MenuCommand::CopySelectedPath: {
+        const SearchResultItem* item = SelectedItem();
+        if (item != nullptr) {
+            platform::copy_text_to_clipboard(window_, item->path);
+            ShowStatus(core::tr(L"The path was copied."));
         }
         break;
     }
-    case MenuCommand::LanguageEnglish:
-        settings_.language = core::Language::English;
-        ApplyLanguage();
-        break;
-    case MenuCommand::LanguageSpanish:
-        settings_.language = core::Language::Spanish;
-        ApplyLanguage();
-        break;
-    case MenuCommand::Reindex:
-        indexer_.Reindex(settings_);
-        ShowStatus(core::tr(L"Refreshing the index…"));
-        if (!text_.empty()) {
-            SubmitSearch();
+    case MenuCommand::CopySelectedName: {
+        const SearchResultItem* item = SelectedItem();
+        if (item != nullptr) {
+            platform::copy_text_to_clipboard(window_, item->name);
+            ShowStatus(core::tr(L"The name was copied."));
         }
         break;
-    case MenuCommand::RestartElevated:
-        if (platform::relaunch_elevated(L"--takeover")) {
-            quitting_ = true;
-            DestroyWindow(window_);
-            window_ = nullptr;
-            return;
+    }
+    case MenuCommand::ExcludeSelectedFolder: {
+        if (menu_target_app_ || menu_target_path_.empty()) {
+            break;
         }
-        ShowStatus(core::tr(L"The app could not restart as administrator."));
+        const std::wstring folder =
+            menu_target_folder_ ? menu_target_path_ : parent_of(menu_target_path_);
+        if (!folder.empty() && AddExcludedFolder(folder)) {
+            ApplyExclusionChange();
+        }
         break;
-    case MenuCommand::Exit:
-        quitting_ = true;
-        DestroyWindow(window_);
-        window_ = nullptr;
-        return;
+    }
+    case MenuCommand::ExcludeSelectedExtension: {
+        if (menu_target_app_ || menu_target_folder_) {
+            break;
+        }
+        const std::wstring extension = extension_of(menu_target_name_);
+        if (!extension.empty() && AddExcludedPattern(L"*." + extension)) {
+            ApplyExclusionChange();
+        }
+        break;
+    }
+    case MenuCommand::PropertiesSelected:
+        ActivateSelected(false, true, false);
+        break;
     case MenuCommand::None:
     default:
         break;
@@ -2989,10 +4417,57 @@ void MainWindow::RunMenuCommand(MenuCommand command) {
 
 void MainWindow::UiaInvoke(std::wstring_view key) {
     if (key == L"settings") {
-        if (menu_open_) {
-            CloseMenu();
+        if (screen_ == Screen::Options) {
+            CloseOptions();
         } else {
-            OpenMenu();
+            OpenOptions();
+        }
+    } else if (key == L"options.back") {
+        CloseOptions();
+    } else if (key == L"options.edit.add") {
+        CommitPatternEdit();
+    } else if (key == L"options.edit.pattern") {
+        BeginPatternEdit();
+    } else if (key.rfind(L"menu.", 0) == 0) {
+        const std::wstring_view rest = key.substr(5);
+        const std::size_t dot = rest.find(L'.');
+        if (dot != std::wstring_view::npos && dot > 0) {
+            const std::wstring index_text(rest.substr(0, dot));
+            wchar_t* end = nullptr;
+            const unsigned long index = std::wcstoul(index_text.c_str(), &end, 10);
+            if (end != index_text.c_str() && *end == L'\0' && menu_open_ &&
+                static_cast<std::size_t>(index) < menu_entries_.size()) {
+                const MenuEntry entry = menu_entries_[static_cast<std::size_t>(index)];
+                if (!entry.separator && !entry.heading && entry.enabled &&
+                    entry.command != MenuCommand::None && window_ != nullptr) {
+                    // Run after the UIA Invoke call returns so the menu item stays
+                    // available for the duration of the provider callback.
+                    PostMessageW(window_, kUiMenuCommandMessage,
+                                 static_cast<WPARAM>(static_cast<int>(entry.command)), 0);
+                }
+            }
+        }
+    } else if (key.rfind(L"options.", 0) == 0) {
+        std::wstring_view row_key = key;
+        const auto strip_suffix = [&](std::wstring_view suffix) {
+            if (row_key.size() > suffix.size() &&
+                row_key.substr(row_key.size() - suffix.size()) == suffix) {
+                row_key = row_key.substr(0, row_key.size() - suffix.size());
+            }
+        };
+        strip_suffix(L".remove");
+        strip_suffix(L".label");
+        for (std::size_t index = 0; index < option_rows_.size(); ++index) {
+            if (option_rows_[index].key == row_key && option_rows_[index].enabled) {
+                const OptionRow row = option_rows_[index];
+                if (row.kind == OptionRow::Kind::Edit) {
+                    option_selected_ = static_cast<int>(index);
+                    BeginPatternEdit();
+                } else if (row.action != OptionAction::None) {
+                    InvokeOptionAction(row);
+                }
+                break;
+            }
         }
     } else if (key == L"search") {
         focus_ = FocusTarget::Search;
@@ -3039,12 +4514,83 @@ void MainWindow::UiaFocus(std::wstring_view key) {
             focus_ = FocusTarget::Results;
             SelectRow(index);
         }
+    } else if (key.rfind(L"options.", 0) == 0 && screen_ == Screen::Options) {
+        if (key == L"options.edit.pattern") {
+            BeginPatternEdit();
+            return;
+        }
+        std::wstring_view row_key = key;
+        const auto strip_suffix = [&](std::wstring_view suffix) {
+            if (row_key.size() > suffix.size() &&
+                row_key.substr(row_key.size() - suffix.size()) == suffix) {
+                row_key = row_key.substr(0, row_key.size() - suffix.size());
+            }
+        };
+        strip_suffix(L".remove");
+        strip_suffix(L".label");
+        if (key == L"options.edit.add") {
+            row_key = L"options.edit.pattern";
+        }
+        for (std::size_t index = 0; index < option_rows_.size(); ++index) {
+            if (option_rows_[index].key == row_key) {
+                option_selected_ = static_cast<int>(index);
+                focus_ = FocusTarget::Options;
+                EnsureOptionsVisible();
+                InvalidateRect(window_, nullptr, FALSE);
+                break;
+            }
+        }
     } else if (key.rfind(L"chip.", 0) == 0) {
         UiaInvoke(key);
+    } else if (key.rfind(L"menu.", 0) == 0 && menu_open_) {
+        const std::wstring_view rest = key.substr(5);
+        const std::size_t dot = rest.find(L'.');
+        if (dot != std::wstring_view::npos && dot > 0) {
+            const std::wstring index_text(rest.substr(0, dot));
+            wchar_t* end = nullptr;
+            const unsigned long index = std::wcstoul(index_text.c_str(), &end, 10);
+            if (end != index_text.c_str() && *end == L'\0' &&
+                static_cast<std::size_t>(index) < menu_entries_.size()) {
+                const MenuEntry& entry = menu_entries_[static_cast<std::size_t>(index)];
+                if (!entry.separator && !entry.heading && entry.enabled) {
+                    menu_hover_ = static_cast<int>(index);
+                    focus_ = FocusTarget::Results;
+                    InvalidateRect(window_, nullptr, FALSE);
+                }
+            }
+        }
     }
 }
 
 void MainWindow::UiaSetText(std::wstring_view key, std::wstring_view text) {
+    if (key == L"options.edit.pattern") {
+        if (screen_ != Screen::Options) {
+            return;
+        }
+        std::wstring value;
+        for (wchar_t character : text) {
+            if (character >= 32 && character != 127) {
+                value.push_back(character);
+            }
+        }
+        if (value.size() > 260) {
+            value.resize(260);
+        }
+        options_edit_text_ = std::move(value);
+        options_edit_caret_ = options_edit_text_.size();
+        options_editing_ = true;
+        caret_visible_ = true;
+        focus_ = FocusTarget::Options;
+        for (std::size_t index = 0; index < option_rows_.size(); ++index) {
+            if (option_rows_[index].kind == OptionRow::Kind::Edit) {
+                option_selected_ = static_cast<int>(index);
+                break;
+            }
+        }
+        EnsureOptionsVisible();
+        InvalidateRect(window_, nullptr, FALSE);
+        return;
+    }
     if (key != L"search") {
         return;
     }
@@ -3118,41 +4664,123 @@ std::vector<ui::UiaElement> MainWindow::UiaSnapshot() {
         return &elements.back();
     };
 
-    if (ui::UiaElement* search = add(L"search", core::tr(L"Search"), ui::UiaRole::Edit,
-                                     SearchRect())) {
-        search->text = text_;
-        search->has_focus = focus_ == FocusTarget::Search;
-        search->help = core::tr(L"Search by name, extension or path");
-    }
-    static const wchar_t* const chip_labels[] = { L"All", L"Files", L"Folders", L"Apps" };
-    for (std::size_t index = 0; index < 4; ++index) {
-        if (ui::UiaElement* chip =
-                add(L"chip." + std::to_wstring(index), core::tr(chip_labels[index]),
-                    ui::UiaRole::TabItem, ChipRect(index))) {
-            chip->selected = static_cast<std::size_t>(filter_) == index;
-            chip->help = core::tr(L"Filter");
+    if (screen_ == Screen::Options) {
+        add(L"options.back", core::tr(L"Back"), ui::UiaRole::Button, OptionsBackRect());
+        const D2D1_RECT_F list = OptionsListRect();
+        for (std::size_t index = 0; index < option_rows_.size(); ++index) {
+            const D2D1_RECT_F rect = OptionsRowRect(index);
+            if (rect.bottom <= list.top || rect.top >= list.bottom) {
+                continue;
+            }
+            const OptionRow& row = option_rows_[index];
+            const bool selected =
+                static_cast<int>(index) == option_selected_ && focus_ == FocusTarget::Options;
+            if (row.kind == OptionRow::Kind::Heading) {
+                if (ui::UiaElement* element =
+                        add(row.key, row.label, ui::UiaRole::Text, rect)) {
+                    element->focusable = false;
+                }
+            } else if (row.kind == OptionRow::Kind::Text) {
+                if (row.action == OptionAction::None) {
+                    if (ui::UiaElement* element =
+                            add(row.key, row.label, ui::UiaRole::Text, rect)) {
+                        element->focusable = false;
+                    }
+                } else {
+                    if (ui::UiaElement* element =
+                            add(row.key + L".label", row.label, ui::UiaRole::Text, rect)) {
+                        element->focusable = false;
+                    }
+                    if (ui::UiaElement* element =
+                            add(row.key + L".remove", core::tr(L"Remove"), ui::UiaRole::Button,
+                                option_remove_rect(rect))) {
+                        element->help = row.label;
+                        element->enabled = row.enabled;
+                        element->has_focus = selected;
+                    }
+                }
+            } else if (row.kind == OptionRow::Kind::Edit) {
+                const D2D1_RECT_F field =
+                    D2D1::RectF(rect.left + 2.0f, rect.top + 4.0f, rect.right - 2.0f,
+                                rect.bottom - 4.0f);
+                if (ui::UiaElement* element =
+                        add(L"options.edit.pattern", core::tr(L"Add pattern"), ui::UiaRole::Edit,
+                            field)) {
+                    element->text = options_edit_text_;
+                    element->help = row.help;
+                    element->has_focus = selected;
+                }
+                const bool add_enabled =
+                    !core::search::normalize_exclusion_pattern(options_edit_text_).empty();
+                if (ui::UiaElement* element =
+                        add(L"options.edit.add", core::tr(L"Add"), ui::UiaRole::Button,
+                            OptionsEditAddRect())) {
+                    element->enabled = add_enabled;
+                    element->help = core::tr(L"Add pattern");
+                }
+            } else if (row.kind == OptionRow::Kind::Toggle) {
+                if (ui::UiaElement* element =
+                        add(row.key, row.label, ui::UiaRole::Toggle, rect)) {
+                    element->toggled = row.checked;
+                    element->enabled = row.enabled;
+                    element->has_focus = selected;
+                }
+            } else {
+                const std::wstring name =
+                    row.value.empty() ? row.label : row.label + L": " + row.value;
+                if (ui::UiaElement* element =
+                        add(row.key, name, ui::UiaRole::Button, rect)) {
+                    element->enabled = row.enabled;
+                    element->help = row.value;
+                    element->has_focus = selected;
+                }
+            }
         }
-    }
+    } else {
+        if (ui::UiaElement* search = add(L"search", core::tr(L"Search"), ui::UiaRole::Edit,
+                                         SearchRect())) {
+            search->text = text_;
+            search->has_focus = focus_ == FocusTarget::Search;
+            search->help = core::tr(L"Search by name, extension or path");
+        }
+        static const wchar_t* const chip_labels[] = { L"All", L"Files", L"Folders", L"Apps" };
+        for (std::size_t index = 0; index < 4; ++index) {
+            if (ui::UiaElement* chip =
+                    add(L"chip." + std::to_wstring(index), core::tr(chip_labels[index]),
+                        ui::UiaRole::TabItem, ChipRect(index))) {
+                chip->selected = static_cast<std::size_t>(filter_) == index;
+                chip->help = core::tr(L"Filter");
+            }
+        }
 
-    const D2D1_RECT_F body = ListBodyRect();
-    const int visible =
-        std::max(1, static_cast<int>(ui::rect_height(body) / ui::kRowHeight));
-    const int first = std::max(0, scroll_rows_);
-    const int last = std::min(static_cast<int>(rows_.size()), first + visible);
-    for (int row = first; row < last; ++row) {
-        const Row& item_row = rows_[static_cast<std::size_t>(row)];
-        if (item_row.header || item_row.item >= items_.size()) {
-            continue;
+        const D2D1_RECT_F body = ListBodyRect();
+        const int visible =
+            std::max(1, static_cast<int>(ui::rect_height(body) / ui::kRowHeight));
+        const int first = std::max(0, scroll_rows_);
+        const int last = std::min(static_cast<int>(rows_.size()), first + visible);
+        for (int row = first; row < last; ++row) {
+            const Row& item_row = rows_[static_cast<std::size_t>(row)];
+            if (item_row.header || item_row.item >= items_.size()) {
+                continue;
+            }
+            const SearchResultItem& item = items_[item_row.item];
+            if (ui::UiaElement* element =
+                    add(RowKey(static_cast<std::size_t>(row)), item.name,
+                        ui::UiaRole::ListItem, RowRect(static_cast<std::size_t>(row)))) {
+                element->selected = row == selected_row_;
+                element->has_focus = row == selected_row_ && focus_ == FocusTarget::Results;
+                element->help = item.location;
+                element->position = static_cast<int>(item_row.item + 1);
+                element->size = static_cast<int>(items_.size());
+            }
         }
-        const SearchResultItem& item = items_[item_row.item];
-        if (ui::UiaElement* element =
-                add(RowKey(static_cast<std::size_t>(row)), item.name, ui::UiaRole::ListItem,
-                    RowRect(static_cast<std::size_t>(row)))) {
-            element->selected = row == selected_row_;
-            element->has_focus = row == selected_row_ && focus_ == FocusTarget::Results;
-            element->help = item.location;
-            element->position = static_cast<int>(item_row.item + 1);
-            element->size = static_cast<int>(items_.size());
+        if (detail_.valid && DetailVisible()) {
+            add(L"detail.open", detail_.app ? core::tr(L"Run app") : core::tr(L"Open"),
+                ui::UiaRole::Button, DetailActionRect(0));
+            add(L"detail.reveal", core::tr(L"Reveal in Explorer"), ui::UiaRole::Button,
+                DetailActionRect(1));
+            add(L"detail.properties", core::tr(L"Properties"), ui::UiaRole::Button,
+                DetailActionRect(2));
         }
     }
 
@@ -3162,13 +4790,21 @@ std::vector<ui::UiaElement> MainWindow::UiaSnapshot() {
     add(L"title.maximize", core::tr(IsZoomed(window_) != FALSE ? L"Restore" : L"Maximize"),
         ui::UiaRole::Button, title_bar_.maximize_rect());
     add(L"title.close", core::tr(L"Close"), ui::UiaRole::Button, title_bar_.close_rect());
-    if (detail_.valid && DetailVisible()) {
-        add(L"detail.open", detail_.app ? core::tr(L"Run app") : core::tr(L"Open"),
-            ui::UiaRole::Button, DetailActionRect(0));
-        add(L"detail.reveal", core::tr(L"Reveal in Explorer"), ui::UiaRole::Button,
-            DetailActionRect(1));
-        add(L"detail.properties", core::tr(L"Properties"), ui::UiaRole::Button,
-            DetailActionRect(2));
+
+    if (menu_open_) {
+        for (std::size_t index = 0; index < menu_entries_.size(); ++index) {
+            const MenuEntry& entry = menu_entries_[index];
+            if (entry.separator || entry.heading) {
+                continue;
+            }
+            const std::wstring key = L"menu." + std::to_wstring(index) + L"." +
+                                     std::to_wstring(static_cast<int>(entry.command));
+            if (ui::UiaElement* element =
+                    add(key, entry.label, ui::UiaRole::MenuItem, MenuRowRect(index))) {
+                element->enabled = entry.enabled;
+                element->selected = menu_hover_ == static_cast<int>(index);
+            }
+        }
     }
     if (ui::UiaElement* status = add(L"status", DisplayedStatusText(), ui::UiaRole::Text,
                                      StatusRect())) {

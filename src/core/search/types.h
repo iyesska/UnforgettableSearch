@@ -83,6 +83,7 @@ struct IndexProgress {
     std::uint64_t folders = 0;
     std::uint64_t apps = 0;
     std::uint64_t volumes = 0;
+    std::uint64_t excluded = 0;
     double elapsed_ms = 0.0;
     bool elevated = false;
     bool can_reindex = false;

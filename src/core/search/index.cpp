@@ -1,5 +1,6 @@
 #include "core/search/index.h"
 
+#include "core/search/exclusions.h"
 #include "core/search/query.h"
 
 #include <windows.h>
@@ -796,7 +797,8 @@ bool FileIndex::matches_paths_locked(const Entry& entry, const Query& query) con
 
 SearchResults FileIndex::Search(const Query& query, Filter filter, SortMode sort,
                                 std::size_t limit, bool show_hidden,
-                                std::uint64_t generation) const {
+                                std::uint64_t generation,
+                                const ExclusionRules& exclusions) const {
     const auto started = std::chrono::steady_clock::now();
     SearchResults results;
     results.generation = generation;
@@ -887,6 +889,40 @@ SearchResults FileIndex::Search(const Query& query, Filter filter, SortMode sort
                               int score = 0;
                               if (!name_matches(name, query, &score)) {
                                   continue;
+                              }
+                              if (!exclusions.empty()) {
+                                  bool excluded = false;
+                                  if (exclusions.hidden || exclusions.system ||
+                                      !exclusions.patterns.empty()) {
+                                      EntryIndex cursor = static_cast<EntryIndex>(index);
+                                      unsigned steps = 0;
+                                      while (cursor != kInvalidEntry && cursor < entries_.size() &&
+                                             steps < 256) {
+                                          const Entry& current = entries_[cursor];
+                                          if (!is_root_flag(current) &&
+                                              ((exclusions.hidden &&
+                                                (current.flags & kFlagHidden) != 0) ||
+                                               (exclusions.system &&
+                                                (current.flags & kFlagSystem) != 0) ||
+                                               name_is_excluded(name_view(current), exclusions))) {
+                                              excluded = true;
+                                              break;
+                                          }
+                                          if (is_root_flag(current)) {
+                                              break;
+                                          }
+                                          cursor = current.parent;
+                                          ++steps;
+                                      }
+                                  }
+                                  if (!excluded && !exclusions.folders.empty()) {
+                                      excluded = path_is_excluded(
+                                          build_path_locked(static_cast<EntryIndex>(index)),
+                                          exclusions);
+                                  }
+                                  if (excluded) {
+                                      continue;
+                                  }
                               }
                               score -= static_cast<int>(std::min<unsigned>(entry.depth, 20));
                               if (folder) {

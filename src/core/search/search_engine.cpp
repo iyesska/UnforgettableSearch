@@ -47,13 +47,14 @@ void SearchEngine::Stop() {
 }
 
 void SearchEngine::Submit(std::wstring text, Filter filter, SortMode sort, std::size_t limit,
-                          bool show_hidden) {
+                          bool show_hidden, ExclusionRules exclusions) {
     std::lock_guard lock(mutex_);
     request_.text = std::move(text);
     request_.filter = filter;
     request_.sort = sort;
     request_.limit = std::clamp<std::size_t>(limit, 1, 1000);
     request_.show_hidden = show_hidden;
+    request_.exclusions = std::move(exclusions);
     request_.generation = ++requested_generation_;
     wake_.notify_one();
 }
@@ -114,7 +115,7 @@ SearchResults SearchEngine::Run(const Request& request) const {
     const Query query = parse_query(request.text);
     if (request.filter != Filter::Apps && !query.apps_only) {
         results = index_.Search(query, request.filter, request.sort, request.limit,
-                                request.show_hidden, request.generation);
+                                request.show_hidden, request.generation, request.exclusions);
         results.query = request.text;
         results.filter = request.filter;
     }

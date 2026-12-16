@@ -12,7 +12,7 @@
 #include <string>
 
 #ifndef US_VERSION
-#define US_VERSION L"0.1.0"
+#define US_VERSION L"0.2.0"
 #endif
 
 namespace {
@@ -32,6 +32,8 @@ std::wstring usage_text() {
            L"  --screenshot <path>       Save a window screenshot and exit\n"
            L"  --screenshot-delay <ms>   Wait before taking the screenshot (default 700)\n"
            L"  --query <text>            Start with a query in the search field\n"
+           L"  --options                 Open the Options page on launch\n"
+           L"  --context-menu            Open the result context menu (dev/screenshot)\n"
            L"  --dark                    Use the dark theme for this launch\n"
            L"  --light                   Use the light theme for this launch\n"
            L"  --english                 Use English for this launch\n"
@@ -80,6 +82,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
             options.force_spanish = true;
         } else if (argument == L"--background") {
             options.background = true;
+        } else if (argument == L"--options") {
+            options.open_options = true;
+        } else if (argument == L"--context-menu") {
+            options.open_context_menu = true;
         } else if (argument == L"--screenshot") {
             if (index + 1 >= argc) {
                 parse_error = L"--screenshot needs a file path.";

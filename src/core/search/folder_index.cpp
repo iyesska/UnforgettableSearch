@@ -1,5 +1,6 @@
 ﻿#include "core/search/folder_index.h"
 
+#include "core/search/exclusions.h"
 #include "core/search/query.h"
 
 #include <windows.h>
@@ -33,8 +34,15 @@ std::wstring extended_path(const std::wstring& path) {
     return L"\\\\?\\" + path;
 }
 
+std::wstring folder_name(std::wstring_view path) {
+    const std::size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring_view::npos ? std::wstring(path)
+                                            : std::wstring(path.substr(slash + 1));
+}
+
 struct ScanContext {
     FileIndex& index;
+    const ExclusionRules& exclusions;
     const std::function<bool()>& should_stop;
     const std::function<void(std::uint64_t, std::uint64_t, const std::wstring&)>& progress;
     FolderScanResult result;
@@ -66,6 +74,12 @@ bool scan_directory(ScanContext& context, const std::wstring& directory, unsigne
         const std::wstring full = directory + L"\\" + std::wstring(name);
         const bool is_directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         const bool is_reparse = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        const bool hidden = (data.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+        const bool system = (data.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) != 0;
+        if (item_is_excluded(name, full, hidden, system, context.exclusions)) {
+            ++context.result.excluded;
+            continue;
+        }
         context.index.AddPath(full, is_directory, data.dwFileAttributes);
         if (is_directory) {
             context.result.folders += 1;
@@ -121,14 +135,19 @@ std::vector<std::wstring> default_folder_roots() {
 
 FolderScanResult scan_folders(
     FileIndex& index, const std::vector<std::wstring>& roots,
-    const std::function<bool()>& should_stop,
+    const ExclusionRules& exclusions, const std::function<bool()>& should_stop,
     const std::function<void(std::uint64_t files, std::uint64_t folders,
                              const std::wstring& current)>& progress) {
-    ScanContext context{ index, should_stop, progress, {}, 0 };
+    ScanContext context{ index, exclusions, should_stop, progress, {}, 0 };
     for (const std::wstring& root : roots) {
         if (context.should_stop()) {
             context.result.canceled = true;
             break;
+        }
+        if (path_is_excluded(root, exclusions) ||
+            name_is_excluded(folder_name(root), exclusions)) {
+            ++context.result.excluded;
+            continue;
         }
         scan_directory(context, root, 0);
     }
