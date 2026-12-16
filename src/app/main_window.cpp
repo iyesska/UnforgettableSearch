@@ -3182,6 +3182,8 @@ void MainWindow::StartScreenshot() {
     ShowWindow(window_, SW_SHOW);
     ClampWindowToWorkArea();
     SetForegroundWindow(window_);
+    InvalidateRect(window_, nullptr, FALSE);
+    UpdateWindow(window_);
     SetTimer(window_, kScreenshotTimer,
              static_cast<UINT>(std::max(120, options_.screenshot_delay_ms)), nullptr);
 }
@@ -3192,6 +3194,8 @@ void MainWindow::FinishScreenshot() {
     }
     screenshot_pending_ = false;
     if (!options_.screenshot_path.empty()) {
+        InvalidateRect(window_, nullptr, FALSE);
+        UpdateWindow(window_);
         CaptureWindowToPng(options_.screenshot_path);
     }
     DestroyWindow(window_);
@@ -3224,8 +3228,11 @@ void MainWindow::CaptureWindowToPng(const std::wstring& path) {
         return;
     }
     HGDIOBJ previous = SelectObject(memory_dc, bitmap);
-    if (PrintWindow(window_, memory_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) == FALSE) {
-        BitBlt(memory_dc, 0, 0, width, height, window_dc, 0, 0, SRCCOPY);
+    // A Direct2D window can return a blank surface through PrintWindow even when
+    // it paints normally. Copy the window DC first and keep PrintWindow as the
+    // fallback for occlusion or a failed blit.
+    if (BitBlt(memory_dc, 0, 0, width, height, window_dc, 0, 0, SRCCOPY) == FALSE) {
+        PrintWindow(window_, memory_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
     }
     GdiFlush();
 
